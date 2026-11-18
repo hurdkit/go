@@ -230,6 +230,12 @@ needtls:
 	// skip TLS setup on OpenBSD
 	JMP ok
 #endif
+#ifdef GOOS_hurd
+	// HTL owns %fs: libc startup already installed the main thread's
+	// TCB, and the g slot lives in libc's static TLS block, so there is
+	// no settls to perform and nothing to verify against m0.tls.
+	JMP ok
+#endif
 #ifdef GOOS_windows
 	// The Windows loader has already set up TLS.
 	JMP ok

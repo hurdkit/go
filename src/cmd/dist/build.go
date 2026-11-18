@@ -103,6 +103,7 @@ var okgoos = []string{
 	"plan9",
 	"windows",
 	"aix",
+	"hurd",
 }
 
 // xinit handles initialization of the various global state, like goroot and goarch.
@@ -630,6 +631,11 @@ func setup() {
 // duplicated here to avoid version skew in the MustLinkExternal function
 // during bootstrapping.
 func mustLinkExternal(goos, goarch string, cgoEnabled bool) bool {
+	if goos == "hurd" {
+		// Even pure-Go Hurd programs call libc from the runtime and
+		// syscall packages, so every hurd/amd64 link is external.
+		return true
+	}
 	if cgoEnabled {
 		switch goarch {
 		case "mips", "mipsle", "mips64", "mips64le":
@@ -1294,6 +1300,7 @@ var cgoEnabled = map[string]bool{
 	"freebsd/arm":     true,
 	"freebsd/arm64":   true,
 	"freebsd/riscv64": true,
+	"hurd/amd64":      true,
 	"illumos/amd64":   true,
 	"linux/386":       true,
 	"linux/amd64":     true,

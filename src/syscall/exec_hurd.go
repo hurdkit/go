@@ -1,0 +1,116 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build hurd
+
+package syscall
+
+// Process creation on Hurd runs through libc posix_spawn(3): Hurd glibc
+// has no futex and HTL owns the thread machinery, so an in-process fork
+// from a multithreaded Go program is avoided entirely (see
+// stuff/GOHURD.md S5). libc_hurd.c's go_hurd_fork_exec wires the file
+// descriptor map, cwd, controlling terminal, session, and process group
+// through posix_spawn file actions and attributes.
+
+import (
+	"unsafe"
+)
+
+// forkExecPipe opens a pipe whose ends are close-on-exec, so a successful
+// exec in the child closes the write end and signals readiness to the
+// parent. Modeled on forkpipe.go (aix/darwin), which is the non-atomic
+// variant; hurd has no pipe2-with-O_CLOEXEC guarantee to rely on here.
+func forkExecPipe(p []int) error {
+	err := Pipe(p)
+	if err != nil {
+		return err
+	}
+	CloseOnExec(p[0])
+	CloseOnExec(p[1])
+	return nil
+}
+
+func acquireForkLock() { ForkLock.Lock() }
+func releaseForkLock() { ForkLock.Unlock() }
+
+type SysProcAttr struct {
+	Chroot     string      // Chroot.
+	Credential *Credential // Credential.
+	Setsid     bool        // Create session.
+	// Setpgid sets the process group ID of the child to Pgid,
+	// or, if Pgid == 0, to the new child's process ID.
+	Setpgid bool
+	// Setctty sets the controlling terminal of the child to
+	// file descriptor Ctty. Ctty must be a descriptor number
+	// in the child process: an index into ProcAttr.Files.
+	Setctty bool
+	Noctty  bool // Detach fd 0 from controlling terminal
+	Ctty    int  // Controlling TTY fd
+	// Foreground places the child process group in the foreground.
+	// This implies Setpgid. The Ctty field must be set to
+	// the descriptor of the controlling TTY.
+	Foreground bool
+	Pgid       int // Child's process group ID if Setpgid.
+}
+
+// forkAndExecFailureCleanup releases parent-side resources after a failed
+// spawn. posix_spawn leaves nothing to release on failure.
+func forkAndExecFailureCleanup(attr *ProcAttr, sys *SysProcAttr) {
+}
+
+func forkAndExecInChild(argv0 *byte, argv, envv []*byte, chroot *byte, dir *byte, attr *ProcAttr, sys *SysProcAttr, pipe int) (pid int, err1 Errno) {
+	// posix_spawn has no chroot, setuid, or controlling-terminal-detach
+	// actions; refuse rather than silently ignore them.
+	if chroot != nil || sys.Credential != nil || sys.Noctty {
+		return 0, ENOSYS
+	}
+
+	// posix_spawn requires NULL-terminated argv/envv.
+	cargv := make([]unsafe.Pointer, len(argv)+1)
+	for i, a := range argv {
+		cargv[i] = unsafe.Pointer(a)
+	}
+	cenvv := make([]unsafe.Pointer, len(envv)+1)
+	for i, e := range envv {
+		cenvv[i] = unsafe.Pointer(e)
+	}
+
+	fds := make([]int32, len(attr.Files))
+	for i, fd := range attr.Files {
+		fds[i] = int32(fd)
+	}
+	var fdp unsafe.Pointer
+	if len(fds) > 0 {
+		fdp = unsafe.Pointer(&fds[0])
+	}
+
+	var dirp unsafe.Pointer
+	if dir != nil {
+		dirp = unsafe.Pointer(dir)
+	}
+
+	setsid := 0
+	if sys.Setsid {
+		setsid = 1
+	}
+	setpgid := 0
+	if sys.Setpgid || sys.Foreground {
+		setpgid = 1
+	}
+	ctty := -1
+	if sys.Setctty || sys.Foreground {
+		ctty = sys.Ctty
+	}
+
+	r := libcForkExec(uintptr(unsafe.Pointer(argv0)),
+		uintptr(unsafe.Pointer(&cargv[0])),
+		uintptr(unsafe.Pointer(&cenvv[0])),
+		uintptr(fdp), uintptr(len(fds)),
+		uintptr(dirp), uintptr(setsid), uintptr(setpgid),
+		uintptr(sys.Pgid), uintptr(ctty))
+	if r < 0 {
+		return 0, Errno(-r)
+	}
+	return int(r), 0
+}

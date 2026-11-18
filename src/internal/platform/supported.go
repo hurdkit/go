@@ -99,6 +99,11 @@ func FuzzInstrumented(goos, goarch string) bool {
 // MustLinkExternal reports whether goos/goarch requires external linking
 // with or without cgo dependencies.
 func MustLinkExternal(goos, goarch string, withCgo bool) bool {
+	if goos == "hurd" {
+		// Even pure-Go Hurd programs call libc from the runtime and
+		// syscall packages, so every hurd/amd64 link is external.
+		return true
+	}
 	if withCgo {
 		switch goarch {
 		case "mips", "mipsle", "mips64", "mips64le":
