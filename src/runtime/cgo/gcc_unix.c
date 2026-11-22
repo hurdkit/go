@@ -61,3 +61,26 @@ threadentry(void *v)
 	crosscall1(ts.fn, setg_gcc, ts.g);
 	return NULL;
 }
+
+#ifdef __GNU__
+/* GNU/Hurd: libcrt.a's startup code references these only weakly
+   (#pragma weak or NULL-checked calls), so in a static cgo binary,
+   where nothing else references them strongly, ld never extracts
+   their members and the references stay NULL. The results:
+   _hurdsig_init calls __pthread_getattr_np et al. through NULL
+   during libc startup (SIGKILL before main), and main is never
+   adopted as a pthread, so the signal thread is created suspended
+   and _hurdsig_init spins forever in __swtch_pri. Anchoring the
+   symbols forces the members out of libcrt.a. */
+extern int __pthread_getattr_np(void *, void *);
+extern int __pthread_attr_getstack(void *, void **, size_t *);
+extern int __pthread_detach(void *);
+extern void __pthread_initialize_minimal(void);
+__attribute__((used))
+static void *const _cgo_hurd_pthread_anchors[] = {
+	(void *)&__pthread_getattr_np,
+	(void *)&__pthread_attr_getstack,
+	(void *)&__pthread_detach,
+	(void *)&__pthread_initialize_minimal,
+};
+#endif

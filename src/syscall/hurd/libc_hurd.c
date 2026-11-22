@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <spawn.h>
@@ -44,7 +45,29 @@ extern int dup3(int, int, int);
    matters more than one literal). */
 #define GO_HURD_POSIX_SPAWN_SETSID 0x80
 
-#define HURD_ERR(r) ((r) == -1 ? -(long) errno : (long) (r))
+/* The syscall expression must be evaluated exactly once. The original
+   ternary form, ((r) == -1 ? -(long) errno : (long) (r)), evaluated the
+   syscall twice on success: once for the -1 test and once for the result,
+   so every write(), read() and pipe() through these wrappers executed
+   twice (observed as doubled program output). Routing through a helper
+   pins single evaluation while keeping the -errno convention. */
+static inline long hurd_result(long r) {
+	return r == -1 ? -(long) errno : r;
+}
+
+#define HURD_ERR(r) (hurd_result(r))
+
+/* Unlike most libc calls, posix_spawn and its attribute helpers return the
+   error number directly instead of setting errno and returning -1. Hurd
+   errno values are positive Mach-style codes, so they can be returned to Go
+   unchanged after negation. Some Hurd spawn paths can still produce a
+   negative sentinel, so fall back to errno and then EIO to preserve the
+   -errno convention used by every helper in this file. */
+static inline long hurd_spawn_error(int r) {
+	if (r > 0) return r;
+	if (errno > 0) return errno;
+	return EIO;
+}
 
 long go_hurd_open(const char *path, int flags, unsigned mode) {
 	return HURD_ERR(open(path, flags, mode));
@@ -83,6 +106,10 @@ long go_hurd_dup3(int oldfd, int newfd, int flags) {
 }
 
 long go_hurd_fcntl(int fd, int cmd, long arg) {
+	return HURD_ERR(fcntl(fd, cmd, arg));
+}
+
+long go_hurd_fcntl_ptr(int fd, int cmd, void *arg) {
 	return HURD_ERR(fcntl(fd, cmd, arg));
 }
 
@@ -134,6 +161,8 @@ long go_hurd_readlink(const char *path, char *buf, unsigned long n) {
 
 long go_hurd_chdir(const char *path) { return HURD_ERR(chdir(path)); }
 
+long go_hurd_fchdir(int fd) { return HURD_ERR(fchdir(fd)); }
+
 long go_hurd_getcwd(char *buf, unsigned long n) {
 	char *r = getcwd(buf, n);
 	return r == NULL ? -(long) errno : (long) (unsigned long) r;
@@ -170,6 +199,16 @@ long go_hurd_umask(unsigned mode) { return (long) umask(mode); }
 long go_hurd_getpid(void) { return (long) getpid(); }
 
 long go_hurd_getppid(void) { return (long) getppid(); }
+
+long go_hurd_getpgid(int pid) { return HURD_ERR(getpgid(pid)); }
+
+long go_hurd_getpgrp(void) { return (long) getpgrp(); }
+
+long go_hurd_tcgetpgrp(int fd) { return HURD_ERR(tcgetpgrp(fd)); }
+
+long go_hurd_tcsetpgrp(int fd, int pgid) {
+	return HURD_ERR(tcsetpgrp(fd, pgid));
+}
 
 long go_hurd_getuid(void) { return (long) getuid(); }
 
@@ -218,6 +257,24 @@ long go_hurd_getrusage(int who, struct rusage *ru) {
 	return HURD_ERR(getrusage(who, ru));
 }
 
+/* A priority of -1 is valid, so getpriority cannot use the usual -errno
+   result convention. Clear errno before the call and report an error only
+   when libc both returns -1 and sets errno. */
+long go_hurd_getpriority(int which, int who, int *prio) {
+	int r;
+
+	errno = 0;
+	r = getpriority(which, who);
+	if (r == -1 && errno != 0)
+		return -(long) errno;
+	*prio = r;
+	return 0;
+}
+
+long go_hurd_setpriority(int which, int who, int prio) {
+	return HURD_ERR(setpriority(which, who, prio));
+}
+
 long go_hurd_getrlimit(int resource, struct rlimit *lim) {
 	return HURD_ERR(getrlimit(resource, lim));
 }
@@ -229,39 +286,12 @@ long go_hurd_setrlimit(int resource, const struct rlimit *lim) {
 /* getdirentries(3) is an always-failing stub in Hurd glibc (E18 in
    stuff/GOHURD.md), but readdir over fdopendir is real. Hurd DIR streams
    position by entry index (telldir returns one, seekdir consumes it), and
-   closedir closes the fd it was handed, so each call dups the fd and resumes
-   from the index recorded for the original fd. The table is keyed by fd
-   number modulo the slot count; two concurrently read directories whose fds
-   collide modulo the slot count would thrash, which Go's serialized
-   per-File reads make a non-issue in practice. */
-
-#define GO_HURD_DIR_SLOTS 1024
-
-static struct {
-	int fd;
-	long index;
-} go_hurd_dirpos[GO_HURD_DIR_SLOTS];
-static pthread_mutex_t go_hurd_dirpos_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static long
-go_hurd_dirpos_get(int fd)
-{
-	long idx;
-	pthread_mutex_lock(&go_hurd_dirpos_lock);
-	idx = go_hurd_dirpos[fd % GO_HURD_DIR_SLOTS].fd == fd
-	    ? go_hurd_dirpos[fd % GO_HURD_DIR_SLOTS].index : 0;
-	pthread_mutex_unlock(&go_hurd_dirpos_lock);
-	return idx;
-}
-
-static void
-go_hurd_dirpos_set(int fd, long idx)
-{
-	pthread_mutex_lock(&go_hurd_dirpos_lock);
-	go_hurd_dirpos[fd % GO_HURD_DIR_SLOTS].fd = fd;
-	go_hurd_dirpos[fd % GO_HURD_DIR_SLOTS].index = idx;
-	pthread_mutex_unlock(&go_hurd_dirpos_lock);
-}
+   closedir closes the fd it was handed, so each call dups the fd and seeks
+   to the resume index handed in through *base. The caller (syscall) owns
+   the position and forgets it on close/dup, so a fresh open of a recycled
+   fd number starts at the beginning; a helper-side fd-keyed cache was
+   tried first and broke re-reads, because recycled fd numbers inherited
+   the previous stream's index and returned zero entries. */
 
 long go_hurd_getdirentries(int fd, char *buf, unsigned long n, long *base) {
 	int fdn;
@@ -270,6 +300,7 @@ long go_hurd_getdirentries(int fd, char *buf, unsigned long n, long *base) {
 	struct dirent *de;
 	long next;
 	int saved;
+	int stopped = 0;
 
 	if (n < sizeof(struct dirent))
 		return -(long) EINVAL;
@@ -284,7 +315,7 @@ long go_hurd_getdirentries(int fd, char *buf, unsigned long n, long *base) {
 		return -(long) saved;
 	}
 
-	next = go_hurd_dirpos_get(fd);
+	next = (base != NULL && *base > 0) ? *base : 0;
 	if (next > 0)
 		seekdir(dir, next);
 
@@ -301,8 +332,18 @@ long go_hurd_getdirentries(int fd, char *buf, unsigned long n, long *base) {
 			namelen++;
 		reclen = (offsetof(struct dirent, d_name) + namelen + 1 + 7)
 		    & ~(size_t) 7;
-		if (p + reclen > end)
+		if (p + reclen > end) {
+			/* readdir has already consumed this entry. Hurd's telldir
+			   returns the index of the next entry, so rewind to the
+			   entry that did not fit instead of silently skipping it. */
+			next = telldir(dir);
+			if (next > 0) {
+				next--;
+				seekdir(dir, next);
+			}
+			stopped = 1;
 			break;
+		}
 		out = (struct dirent *) p;
 		out->d_ino = de->d_ino;
 		out->d_reclen = (unsigned short) reclen;
@@ -317,14 +358,14 @@ long go_hurd_getdirentries(int fd, char *buf, unsigned long n, long *base) {
 		errno = 0;
 	}
 
-	next = telldir(dir);
+	if (!stopped)
+		next = telldir(dir);
 	saved = errno;
 	closedir(dir); /* closes fdn */
 
 	if (saved != 0 && p == buf)
 		return -(long) saved;
 
-	go_hurd_dirpos_set(fd, next);
 	if (base != NULL)
 		*base = next;
 	return p - buf;
@@ -455,51 +496,72 @@ long go_hurd_execve(const char *path, char *const argv[], char *const envp[]) {
 	return -(long) errno;
 }
 
-// posix_spawn-based process creation. Hurd glibc has no futex and HTL
-// owns the thread machinery, so fork(2) from a multithreaded Go process
-// is avoided entirely; posix_spawn(3) is libc's supported creation path.
-// Returns the child pid on success, or -errno on failure.
-long go_hurd_fork_exec(const char *path, char *const argv[],
-                       char *const envp[], const int *fds, int nfds,
-                       const char *dir, int setsid, int setpgid, int pgid,
-                       int ctty) {
+/* glibc's Hurd posix_spawn implementation copies the process descriptor
+   table with several alloca calls in the calling thread. The table grows
+   with the number of open descriptors, so the required C stack is much
+   larger than a Go goroutine stack. Run the spawn on a short-lived pthread
+   with a stack large enough for those copies instead of overrunning the
+   goroutine stack and corrupting neighboring goroutines. */
+#define GO_HURD_SPAWN_STACK_SIZE (256 * 1024)
+
+struct go_hurd_spawn_request {
+	const char *path;
+	char *const *argv;
+	char *const *envp;
+	const int *fds;
+	unsigned long nfds;
+	const char *dir;
+	unsigned long setsid;
+	unsigned long setpgid;
+	unsigned long pgid;
+	unsigned long ctty;
+	sigset_t sigmask;
+	long result;
+};
+
+static long go_hurd_fork_exec_impl(struct go_hurd_spawn_request *request) {
 	posix_spawn_file_actions_t fa;
 	posix_spawnattr_t sa;
-	pid_t pid;
+	pid_t pid = -1;
+	int nfds = (int) request->nfds;
+	int ctty = (int) request->ctty;
 	int r, i;
-	short flags = 0;
+	short flags = POSIX_SPAWN_SETSIGMASK;
 
 	r = posix_spawn_file_actions_init(&fa);
-	if (r != 0) return -r;
+	if (r != 0) return -hurd_spawn_error(r);
 	r = posix_spawnattr_init(&sa);
 	if (r != 0) {
 		posix_spawn_file_actions_destroy(&fa);
-		return -r;
+		return -hurd_spawn_error(r);
 	}
+	r = posix_spawnattr_setsigmask(&sa, &request->sigmask);
+	if (r != 0) goto fail;
 	for (i = 0; i < nfds; i++) {
-		if (fds[i] == i) continue;
-		r = posix_spawn_file_actions_adddup2(&fa, fds[i], i);
+		if (request->fds[i] == i) continue;
+		r = posix_spawn_file_actions_adddup2(&fa, request->fds[i], i);
 		if (r != 0) goto fail;
 	}
-	if (dir != NULL) {
-		r = posix_spawn_file_actions_addchdir_np(&fa, dir);
+	if (request->dir != NULL) {
+		r = posix_spawn_file_actions_addchdir_np(&fa, request->dir);
 		if (r != 0) goto fail;
 	}
 	if (ctty >= 0) {
 		r = posix_spawn_file_actions_addtcsetpgrp_np(&fa, ctty);
 		if (r != 0) goto fail;
 	}
-	if (setsid) flags |= GO_HURD_POSIX_SPAWN_SETSID;
-	if (setpgid) {
+	if (request->setsid) flags |= GO_HURD_POSIX_SPAWN_SETSID;
+	if (request->setpgid) {
 		flags |= POSIX_SPAWN_SETPGROUP;
-		r = posix_spawnattr_setpgroup(&sa, pgid);
+		r = posix_spawnattr_setpgroup(&sa, (int) request->pgid);
 		if (r != 0) goto fail;
 	}
 	if (flags) {
 		r = posix_spawnattr_setflags(&sa, flags);
 		if (r != 0) goto fail;
 	}
-	r = posix_spawn(&pid, path, &fa, &sa, argv, envp);
+	r = posix_spawn(&pid, request->path, &fa, &sa, request->argv,
+	                request->envp);
 	if (r != 0) goto fail;
 	posix_spawnattr_destroy(&sa);
 	posix_spawn_file_actions_destroy(&fa);
@@ -507,5 +569,57 @@ long go_hurd_fork_exec(const char *path, char *const argv[],
 fail:
 	posix_spawnattr_destroy(&sa);
 	posix_spawn_file_actions_destroy(&fa);
-	return -r;
+	return -hurd_spawn_error(r);
+}
+
+static void *go_hurd_fork_exec_worker(void *argp) {
+	struct go_hurd_spawn_request *request = argp;
+	request->result = go_hurd_fork_exec_impl(request);
+	return NULL;
+}
+
+// posix_spawn-based process creation. Hurd glibc has no futex and HTL
+// owns the thread machinery, so fork(2) from a multithreaded Go process
+// is avoided entirely; posix_spawn(3) is libc's supported creation path.
+// Returns the child pid on success, or -errno on failure.
+long go_hurd_fork_exec(const struct go_hurd_spawn_request *requestp) {
+	struct go_hurd_spawn_request request = *requestp;
+	pthread_attr_t attr;
+	pthread_t thread;
+	sigset_t blocked, oldmask;
+	int attr_initialized = 0;
+	int r;
+
+	request.result = -EIO;
+
+	r = pthread_sigmask(SIG_SETMASK, NULL, &oldmask);
+	if (r != 0) return -r;
+	request.sigmask = oldmask;
+
+	/* The helper is not a Go runtime thread and cannot safely run the Go
+	   signal handler. Block signals while creating it so it inherits a
+	   fully blocked mask. The spawn attributes restore the caller's mask
+	   for the child, preserving normal process-creation semantics. */
+	sigfillset(&blocked);
+	r = pthread_sigmask(SIG_SETMASK, &blocked, NULL);
+	if (r != 0) return -r;
+
+	r = pthread_attr_init(&attr);
+	if (r == 0) {
+		attr_initialized = 1;
+		r = pthread_attr_setstacksize(&attr, GO_HURD_SPAWN_STACK_SIZE);
+		if (r == 0)
+			r = pthread_create(&thread, &attr,
+			                   go_hurd_fork_exec_worker, &request);
+	}
+	pthread_sigmask(SIG_SETMASK, &oldmask, NULL);
+	if (r != 0) {
+		if (attr_initialized) pthread_attr_destroy(&attr);
+		return -r;
+	}
+
+	r = pthread_join(thread, NULL);
+	pthread_attr_destroy(&attr);
+	if (r != 0) return -r;
+	return request.result;
 }

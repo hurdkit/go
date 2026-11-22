@@ -358,7 +358,13 @@ func doSigPreempt(gp *g, ctxt *sigctxt) {
 	}
 }
 
-const preemptMSupported = true
+// Hurd can deliver a signal while the interrupted thread is already using
+// its alternate signal stack. glibc then resumes the interrupted thread on
+// its normal stack, which the runtime cannot distinguish from a handler that
+// was installed without SA_ONSTACK. Until Hurd's signal delivery supports
+// nested handlers safely, disable asynchronous preemption so the runtime does
+// not send SIGURG into that state.
+const preemptMSupported = GOOS != "hurd"
 
 // preemptM sends a preemption request to the M running gp. This request may
 // be handled asynchronously and may be coalesced with other requests to

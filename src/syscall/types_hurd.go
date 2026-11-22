@@ -87,6 +87,7 @@ type Timezone C.struct_timezone
 
 type Stat_t C.struct_stat
 type Statfs_t C.struct_statfs
+type Flock_t C.struct_flock
 
 const (
 	sizeofStat_t   = C.sizeof_struct_stat

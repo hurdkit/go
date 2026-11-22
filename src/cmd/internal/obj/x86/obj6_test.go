@@ -59,6 +59,28 @@ func TestOpenBSDSharedTLS(t *testing.T) {
 	}
 }
 
+func TestHurdStackSplitUsesTCBForG(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+
+	dir := t.TempDir()
+	source := filepath.Join(dir, "stack.s")
+	if err := os.WriteFile(source, []byte("TEXT ·stack(SB),$256-0\n\tRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "tool", "asm", "-S", "-o", filepath.Join(dir, "stack.o"), source)
+	cmd.Env = append(os.Environ(), "GOARCH=amd64", "GOOS=hurd")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to assemble Hurd stack split: %v\n%s", err, out)
+	}
+	if bytes.Contains(out, []byte("R_TLS_LE")) {
+		t.Fatalf("Hurd stack split used a Go TLS relocation:\n%s", out)
+	}
+	if !bytes.Contains(out, []byte("64(FS), R14")) {
+		t.Fatalf("Hurd stack split did not load g from the glibc TCB:\n%s", out)
+	}
+}
+
 const testdata = `
 MOVQ AX, AX -> MOVQ AX, AX
 

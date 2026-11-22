@@ -17,6 +17,24 @@ import (
 	"unsafe"
 )
 
+// libcSpawnRequest mirrors struct go_hurd_spawn_request in
+// syscall/hurd/libc_hurd.c. The C helper receives one pointer so its
+// calling convention does not depend on stack argument alignment.
+type libcSpawnRequest struct {
+	path    uintptr
+	argv    uintptr
+	envp    uintptr
+	fds     uintptr
+	nfds    uintptr
+	dir     uintptr
+	setsid  uintptr
+	setpgid uintptr
+	pgid    uintptr
+	ctty    uintptr
+	sigmask uintptr
+	result  uintptr
+}
+
 // forkExecPipe opens a pipe whose ends are close-on-exec, so a successful
 // exec in the child closes the write end and signals readiness to the
 // parent. Modeled on forkpipe.go (aix/darwin), which is the non-atomic
@@ -103,12 +121,19 @@ func forkAndExecInChild(argv0 *byte, argv, envv []*byte, chroot *byte, dir *byte
 		ctty = sys.Ctty
 	}
 
-	r := libcForkExec(uintptr(unsafe.Pointer(argv0)),
-		uintptr(unsafe.Pointer(&cargv[0])),
-		uintptr(unsafe.Pointer(&cenvv[0])),
-		uintptr(fdp), uintptr(len(fds)),
-		uintptr(dirp), uintptr(setsid), uintptr(setpgid),
-		uintptr(sys.Pgid), uintptr(ctty))
+	request := libcSpawnRequest{
+		path:    uintptr(unsafe.Pointer(argv0)),
+		argv:    uintptr(unsafe.Pointer(&cargv[0])),
+		envp:    uintptr(unsafe.Pointer(&cenvv[0])),
+		fds:     uintptr(fdp),
+		nfds:    uintptr(len(fds)),
+		dir:     uintptr(dirp),
+		setsid:  uintptr(setsid),
+		setpgid: uintptr(setpgid),
+		pgid:    uintptr(sys.Pgid),
+		ctty:    uintptr(ctty),
+	}
+	r := libcForkExec(uintptr(unsafe.Pointer(&request)))
 	if r < 0 {
 		return 0, Errno(-r)
 	}

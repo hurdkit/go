@@ -26,10 +26,21 @@
 	MOVQ	(R11)(r*8), r \
 	MOVQ	runtime·tls_g(SB), R11 \
 	LEAQ	(r)(R11*1), r
+#define g(r) 0(r)(TLS*1)
 #else
-#define	get_tls(r)	MOVQ TLS, r
+#ifdef GOOS_hurd
+// Hurd glibc's thread pointer starts with tcbhead_t.tcb, so %fs:0
+// must remain the TCB self pointer. The unused tcbhead_t field at
+// offset 0x40 is reserved for the runtime's g pointer. Direct FS
+// addressing is required because Go's TLS relocations resolve against
+// the executable's PT_TLS block, not glibc's TCB.
+#define get_tls(r) MOVQ $0, r
+#define g(r) 0x40(FS)
+#else
+#define get_tls(r) MOVQ TLS, r
+#define g(r) 0(r)(TLS*1)
 #endif
-#define	g(r)	0(r)(TLS*1)
+#endif
 #endif
 
 #ifdef GOARCH_386

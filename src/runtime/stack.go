@@ -72,7 +72,15 @@ const (
 	// to each stack below the usual guard area for OS-specific
 	// purposes like signal handling. Used on Windows, Plan 9,
 	// and iOS because they do not use a separate stack.
-	stackSystem = goos.IsWindows*4096 + goos.IsPlan9*512 + goos.IsIos*goarch.IsArm64*1024
+	//
+	// Hurd uses it for the opposite reason: the runtime calls into
+	// glibc directly from the goroutine stack (see syscall/libc_hurd.c),
+	// and Hurd's RPC stubs and path lookup need more stack than the Go
+	// frames leave behind. Without the extra room the C code runs past
+	// the bottom of the goroutine stack and scribbles over the memory
+	// of neighbouring goroutines. Large libc operations, such as
+	// glibc's posix_spawn, run on a dedicated pthread stack instead.
+	stackSystem = goos.IsWindows*4096 + goos.IsPlan9*512 + goos.IsIos*goarch.IsArm64*1024 + goos.IsHurd*4096
 
 	// The minimum size of stack used by Go code
 	stackMin = 2048

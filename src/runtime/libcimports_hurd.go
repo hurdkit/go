@@ -29,6 +29,7 @@ package runtime
 //go:cgo_import_static pipe2
 //go:cgo_import_static poll
 //go:cgo_import_static pthread_attr_destroy
+//go:cgo_import_static pthread_attr_getstack
 //go:cgo_import_static pthread_attr_init
 //go:cgo_import_static pthread_attr_setstack
 //go:cgo_import_static pthread_cond_init
@@ -37,6 +38,7 @@ package runtime
 //go:cgo_import_static pthread_cond_wait
 //go:cgo_import_static pthread_create
 //go:cgo_import_static pthread_exit
+//go:cgo_import_static pthread_getattr_np
 //go:cgo_import_static pthread_kill
 //go:cgo_import_static pthread_mutex_init
 //go:cgo_import_static pthread_mutex_lock

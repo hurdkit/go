@@ -231,9 +231,9 @@ needtls:
 	JMP ok
 #endif
 #ifdef GOOS_hurd
-	// HTL owns %fs: libc startup already installed the main thread's
-	// TCB, and the g slot lives in libc's static TLS block, so there is
-	// no settls to perform and nothing to verify against m0.tls.
+	// HTL owns %fs and libc's tcbhead_t starts with the TCB self
+	// pointer. The runtime stores g in the unused tcbhead_t field at
+	// %fs:0x40, so there is no per-M TLS setup to perform here.
 	JMP ok
 #endif
 #ifdef GOOS_windows

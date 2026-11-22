@@ -22,6 +22,7 @@ package syscall
 
 import (
 	"strconv"
+	"sync"
 	"unsafe"
 )
 
@@ -174,6 +175,7 @@ func libcDup(fd uintptr) int64
 func libcDup2(from, to uintptr) int64
 func libcDup3(from, to, flags uintptr) int64
 func libcFcntl(fd, cmd, arg uintptr) int64
+func libcFcntlPtr(fd, cmd, arg uintptr) int64
 func libcIoctl(fd, req, arg uintptr) int64
 func libcFsync(fd uintptr) int64
 func libcFstat(fd, st uintptr) int64
@@ -188,6 +190,7 @@ func libcLink(oldpath, newpath uintptr) int64
 func libcSymlink(target, link uintptr) int64
 func libcReadlink(path, buf, n uintptr) int64
 func libcChdir(path uintptr) int64
+func libcFchdir(fd uintptr) int64
 func libcGetcwd(buf, n uintptr) int64
 func libcChmod(path, mode uintptr) int64
 func libcFchmod(fd, mode uintptr) int64
@@ -199,6 +202,10 @@ func libcFtruncate(fd, length uintptr) int64
 func libcUmask(mode uintptr) int64
 func libcGetpid() int64
 func libcGetppid() int64
+func libcGetpgid(pid uintptr) int64
+func libcGetpgrp() int64
+func libcTcgetpgrp(fd uintptr) int64
+func libcTcsetpgrp(fd, pgid uintptr) int64
 func libcGetuid() int64
 func libcGeteuid() int64
 func libcGetgid() int64
@@ -214,6 +221,8 @@ func libcGethostname(buf, n uintptr) int64
 func libcUname(buf uintptr) int64
 func libcUtimensat(dirfd, path, times, flags uintptr) int64
 func libcGetrusage(who, rusage uintptr) int64
+func libcGetpriority(which, who, prio uintptr) int64
+func libcSetpriority(which, who, prio uintptr) int64
 func libcGetrlimit(resource, lim uintptr) int64
 func libcSetrlimit(resource, lim uintptr) int64
 func libcGetdirentries(fd, buf, n, base uintptr) int64
@@ -248,7 +257,7 @@ func libcSendmsg(fd, msg, flags uintptr) int64
 func libcRecvfrom(fd, buf, n, flags, from, len uintptr) int64
 func libcShutdown(fd, how uintptr) int64
 func libcExecve(path, argv, envp uintptr) int64
-func libcForkExec(path, argv, envp, fds uintptr, nfds, dir, setsid, setpgid, pgid, ctty uintptr) int64
+func libcForkExec(request uintptr) int64
 
 // SetLen sets the length of the iovec, matching the cmsg conventions
 // of the other Unix ports.
@@ -285,12 +294,28 @@ func execveLibcWrapper(path *byte, argv **byte, envp **byte) error {
 
 // ---- File and directory operations ----
 
+// oAccessMode masks the access mode bits of an open flag value. On Hurd the
+// three access modes are O_RDONLY (1), O_WRONLY (2) and O_RDWR (3), unlike
+// POSIX where O_RDONLY is 0.
+const oAccessMode = O_WRONLY | O_RDWR
+
+// openFlags completes an open flag value that selects no access mode. POSIX
+// callers rely on O_RDONLY being 0, but Hurd's O_RDONLY is 1, so such a
+// descriptor is opened with no access at all and every read on it fails with
+// EBADF. Filling in O_RDONLY keeps those callers working.
+func openFlags(flags int) int {
+	if flags&oAccessMode == 0 {
+		return flags | O_RDONLY
+	}
+	return flags
+}
+
 func Open(path string, mode int, perm uint32) (fd int, err error) {
 	p, err := BytePtrFromString(path)
 	if err != nil {
 		return -1, err
 	}
-	r := libcOpen(uintptr(unsafe.Pointer(p)), uintptr(mode), uintptr(perm))
+	r := libcOpen(uintptr(unsafe.Pointer(p)), uintptr(openFlags(mode)), uintptr(perm))
 	if r < 0 {
 		return -1, Errno(-r)
 	}
@@ -298,6 +323,7 @@ func Open(path string, mode int, perm uint32) (fd int, err error) {
 }
 
 func Close(fd int) (err error) {
+	forgetDirPos(fd)
 	if r := libcClose(uintptr(fd)); r < 0 {
 		return Errno(-r)
 	}
@@ -384,7 +410,7 @@ func Fsync(fd int) error {
 }
 
 func Fchdir(fd int) (err error) {
-	if r := libcChdir(uintptr(fd)); r < 0 {
+	if r := libcFchdir(uintptr(fd)); r < 0 {
 		return Errno(-r)
 	}
 	return nil
@@ -433,6 +459,7 @@ func Dup2(from int, to int) (err error) {
 	if r := libcDup2(uintptr(from), uintptr(to)); r < 0 {
 		return Errno(-r)
 	}
+	forgetDirPos(to)
 	return nil
 }
 
@@ -440,6 +467,7 @@ func Dup3(from int, to int, flags int) (err error) {
 	if r := libcDup3(uintptr(from), uintptr(to), uintptr(flags)); r < 0 {
 		return Errno(-r)
 	}
+	forgetDirPos(to)
 	return nil
 }
 
@@ -447,6 +475,9 @@ func Fcntl(fd int, cmd int, arg int) (val int, err error) {
 	r := libcFcntl(uintptr(fd), uintptr(cmd), uintptr(arg))
 	if r < 0 {
 		return 0, Errno(-r)
+	}
+	if cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC {
+		forgetDirPos(int(r))
 	}
 	return int(r), nil
 }
@@ -708,6 +739,37 @@ func Getpid() (pid int) { return int(libcGetpid()) }
 
 func Getppid() (pid int) { return int(libcGetppid()) }
 
+// Getpgid returns the process group ID of pid.
+func Getpgid(pid int) (pgid int, err error) {
+	r := libcGetpgid(uintptr(pid))
+	if r < 0 {
+		return 0, Errno(-r)
+	}
+	return int(r), nil
+}
+
+// Getpgrp returns the process group ID of the calling process.
+func Getpgrp() (pgrp int) { return int(libcGetpgrp()) }
+
+// Tcgetpgrp returns the foreground process group ID of the terminal
+// associated with fd.
+func Tcgetpgrp(fd int) (pgid int32, err error) {
+	r := libcTcgetpgrp(uintptr(fd))
+	if r < 0 {
+		return -1, Errno(-r)
+	}
+	return int32(r), nil
+}
+
+// Tcsetpgrp sets the foreground process group ID of the terminal associated
+// with fd to pgid.
+func Tcsetpgrp(fd int, pgid int32) (err error) {
+	if r := libcTcsetpgrp(uintptr(fd), uintptr(pgid)); r < 0 {
+		return Errno(-r)
+	}
+	return nil
+}
+
 func Getuid() (uid int) { return int(libcGetuid()) }
 
 func Geteuid() (uid int) { return int(libcGeteuid()) }
@@ -829,6 +891,26 @@ func Getrusage(who int, rusage *Rusage) error {
 	return nil
 }
 
+// Getpriority returns the scheduling priority of the process, process group,
+// or user selected by which and who.
+func Getpriority(which int, who int) (prio int, err error) {
+	var value int32
+	r := libcGetpriority(uintptr(which), uintptr(who), uintptr(unsafe.Pointer(&value)))
+	if r < 0 {
+		return 0, Errno(-r)
+	}
+	return int(value), nil
+}
+
+// Setpriority sets the scheduling priority of the process, process group, or
+// user selected by which and who.
+func Setpriority(which int, who int, prio int) (err error) {
+	if r := libcSetpriority(uintptr(which), uintptr(who), uintptr(prio)); r < 0 {
+		return Errno(-r)
+	}
+	return nil
+}
+
 func Getrlimit(resource int, lim *Rlimit) (err error) {
 	if r := libcGetrlimit(uintptr(resource), uintptr(unsafe.Pointer(lim))); r < 0 {
 		return Errno(-r)
@@ -837,17 +919,52 @@ func Getrlimit(resource int, lim *Rlimit) (err error) {
 }
 
 func getrlimit(resource int, lim *Rlimit) (err error) { return Getrlimit(resource, lim) }
-func setrlimit(resource int, lim *Rlimit) (err error) { return Setrlimit(resource, lim) }
+func setrlimit(resource int, lim *Rlimit) (err error) {
+	if r := libcSetrlimit(uintptr(resource), uintptr(unsafe.Pointer(lim))); r < 0 {
+		return Errno(-r)
+	}
+	return nil
+}
+
+// dirPos remembers how far each open directory fd has been read. The
+// getdirentries emulation restarts a fresh DIR stream on every call, so the
+// resume index must come from Go. Entries are dropped when the fd is closed
+// or overwritten by dup: fd numbers are recycled, and a stale index would
+// make a newly opened directory resume mid-stream (or at EOF), which the
+// module index exposed as missing std packages.
+var (
+	dirPosMu sync.Mutex
+	dirPos   = make(map[int]int64)
+)
+
+func dirPosGet(fd int) int64 {
+	dirPosMu.Lock()
+	defer dirPosMu.Unlock()
+	return dirPos[fd]
+}
+
+func dirPosSet(fd int, pos int64) {
+	dirPosMu.Lock()
+	dirPos[fd] = pos
+	dirPosMu.Unlock()
+}
+
+func forgetDirPos(fd int) {
+	dirPosMu.Lock()
+	delete(dirPos, fd)
+	dirPosMu.Unlock()
+}
 
 func ReadDirent(fd int, buf []byte) (n int, err error) {
 	if len(buf) == 0 {
 		return 0, nil
 	}
-	var base int64
+	base := dirPosGet(fd)
 	r := libcGetdirentries(uintptr(fd), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&base)))
 	if r < 0 {
 		return int(r), Errno(-r)
 	}
+	dirPosSet(fd, base)
 	return int(r), nil
 }
 
@@ -1099,10 +1216,8 @@ func sendmsgN(fd int, p, oob []byte, ptr unsafe.Pointer, salen _Socklen, flags i
 	if err != nil {
 		return
 	}
-	if n == len(p) && len(oob) > 0 {
-		// There is no error and we sent everything we were asked to
-		// send, but there is ancillary data that has not been sent.
-		err = ENOBUFS
+	if len(oob) > 0 && len(p) == 0 {
+		n = 0
 	}
 	return
 }
@@ -1144,7 +1259,7 @@ func Openat(dirfd int, path string, flags int, mode uint32) (fd int, err error) 
 	if err != nil {
 		return -1, err
 	}
-	r := libcOpenat(uintptr(dirfd), uintptr(unsafe.Pointer(p)), uintptr(flags), uintptr(mode))
+	r := libcOpenat(uintptr(dirfd), uintptr(unsafe.Pointer(p)), uintptr(openFlags(flags)), uintptr(mode))
 	if r < 0 {
 		return -1, Errno(-r)
 	}

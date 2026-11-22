@@ -32,6 +32,9 @@ type mOS struct {
 	created bool
 }
 
+// pthreadAttrSize is sizeof(pthread_attr_t) in Hurd glibc.
+const pthreadAttrSize = 48
+
 // libc wrappers implemented in sys_hurd_amd64.s.
 //
 //go:noescape
@@ -66,6 +69,12 @@ func pthread_attr_setdetachstate(attr *byte, state int32) int32
 
 //go:noescape
 func pthread_attr_getstacksize(attr *byte, size *uintptr) int32
+
+//go:noescape
+func pthread_attr_getstack(attr *byte, addr, size *uintptr) int32
+
+//go:noescape
+func pthread_getattr_np(tid uint64, attr *byte) int32
 
 //go:noescape
 func pthread_attr_destroy(attr *byte) int32
@@ -227,8 +236,82 @@ func semawakeup(mp *m) {
 	pthread_mutex_unlock(&mp.mOS.mutex[0])
 }
 
+// The read and write file descriptors used by the sigNote functions.
+var sigNoteRead, sigNoteWrite int32
+
+// sigNoteErrno holds the errno of a failed sigNoteSetupPipe call.
+var sigNoteErrno int32
+
+// sigNoteSetup initializes a single, there-can-only-be-one, async-signal-safe note.
+//
+// The notes on Hurd are normally implemented with the pthread mutex and
+// condvar emulation in lock_sema.go, but pthread_mutex_lock,
+// pthread_cond_signal and pthread_mutex_unlock are not async-signal-safe.
+// There is only one case where we need to wake up a note from a signal
+// handler: the sigsend function. The signal handler code does not require
+// all the features of notes: it does not need to do a timed wait.
+// This is a separate implementation of notes, based on a pipe, that does
+// not support timed waits but is async-signal-safe.
+func sigNoteSetup(*note) {
+	if sigNoteRead != 0 || sigNoteWrite != 0 {
+		// Generalizing this would require avoiding the pipe-fork-closeonexec race, which entangles syscall.
+		throw("duplicate sigNoteSetup")
+	}
+	// The pipe must be created on the system stack: Hurd's glibc implements
+	// pipe2 with socketpair, and the socket-server lookup in that path needs
+	// more stack than a goroutine stack keeps free below the current frame.
+	systemstack(sigNoteSetupPipe)
+	if sigNoteErrno != 0 {
+		println("runtime: pipe2 failed with", sigNoteErrno)
+		throw("pipe failed")
+	}
+}
+
+// sigNoteSetupPipe creates the sigNote pipe.
+// It must run on the system stack; see sigNoteSetup.
+//
+//go:systemstack
+func sigNoteSetupPipe() {
+	// Both ends are non-blocking: the write end must not block the signal
+	// handler that wakes the note up, and the read end is polled instead of
+	// read from directly.
+	sigNoteRead, sigNoteWrite, sigNoteErrno = pipe2(_O_NONBLOCK | _O_CLOEXEC)
+}
+
+// sigNoteWakeup wakes up a thread sleeping on a note created by sigNoteSetup.
+func sigNoteWakeup(*note) {
+	var b byte
+	write1(uintptr(sigNoteWrite), unsafe.Pointer(&b), 1)
+}
+
+// sigNoteSleep waits for a note created by sigNoteSetup to be woken.
+//
+// The read end of the pipe is non-blocking, so the wait is done with
+// poll(2) rather than with a blocking read.
+func sigNoteSleep(*note) {
+	var fds [1]pollfd
+	fds[0].fd = sigNoteRead
+	fds[0].events = _POLLIN
+	var b byte
+	for {
+		entersyscallblock()
+		n := poll(&fds[0], 1, -1)
+		exitsyscall()
+		if n == -_EINTR {
+			continue
+		}
+		if n < 0 {
+			println("runtime: poll failed with", -n)
+			throw("runtime: sigNoteSleep poll failed")
+		}
+		if read(sigNoteRead, noescape(unsafe.Pointer(&b)), 1) == 1 {
+			return
+		}
+	}
+}
+
 func newosproc(mp *m) {
-	var attr [48]byte // sizeof(pthread_attr_t)=48
+	var attr [pthreadAttrSize]byte
 	var oset sigset
 	// Disable signals during thread creation, so the new thread starts
 	// with signals disabled; minit installs the real mask. Same reasoning
@@ -268,7 +351,7 @@ func newosproc0(stacksize uintptr, fn unsafe.Pointer) {
 		writeErrStr(failallocatestack)
 		exit(1)
 	}
-	var attr [48]byte // sizeof(pthread_attr_t)=48
+	var attr [pthreadAttrSize]byte
 	if err := pthread_attr_init(&attr[0]); err != 0 {
 		throw("pthread_attr_init")
 	}
@@ -350,8 +433,65 @@ func mpreinit(mp *m) {
 // Called to initialize a new m (including the bootstrap m).
 // Called on the new thread, cannot allocate memory.
 func minit() {
-	getg().m.procid = pthread_self()
+	mp := getg().m
+	mp.procid = pthread_self()
+	initHurdStackBounds(mp)
 	minitSignals()
+	initHurdSignalStackFlags()
+	checkHurdSignalStack(mp)
+}
+
+// initHurdStackBounds replaces mstart0's provisional stack bounds with the
+// actual pthread stack bounds. mstart0 only receives the stack size on Hurd,
+// so without this lookup a signal delivered on the pthread stack cannot be
+// recognized as a system-stack signal.
+func initHurdStackBounds(mp *m) {
+	var attr [pthreadAttrSize]byte
+	if err := pthread_getattr_np(mp.procid, &attr[0]); err != 0 {
+		throw("pthread_getattr_np")
+	}
+	var stackAddr, stackSize uintptr
+	if err := pthread_attr_getstack(&attr[0], &stackAddr, &stackSize); err != 0 {
+		throw("pthread_attr_getstack")
+	}
+	pthread_attr_destroy(&attr[0])
+	if stackSize == 0 || stackAddr+stackSize < stackAddr {
+		throw("invalid pthread stack bounds")
+	}
+	mp.g0.stack.lo = stackAddr
+	mp.g0.stack.hi = stackAddr + stackSize
+	mp.g0.stackguard0 = stackAddr + stackGuard
+	mp.g0.stackguard1 = mp.g0.stackguard0
+}
+
+// initHurdSignalStackFlags ensures that inherited Go signal handlers on a
+// new Hurd thread request the alternate signal stack. Signal dispositions
+// are shared by Hurd's global signal receivers, but sigaltstack is per thread.
+func initHurdSignalStackFlags() {
+	goHandler := abi.FuncPCABI0(sigtramp)
+	for i := uint32(0); i < _NSIG; i++ {
+		if getsig(i) == goHandler {
+			setsigstack(i)
+		}
+	}
+}
+
+// checkHurdSignalStack verifies that Hurd installed the Go signal stack on
+// this thread. Hurd keeps sigaltstack state per thread, so an inherited or
+// stale alternate stack would make signal handling use the wrong memory.
+func checkHurdSignalStack(mp *m) {
+	if !mp.newSigstack {
+		return
+	}
+	var st stackt
+	if sigaltstack(nil, &st) != 0 {
+		throw("sigaltstack")
+	}
+	if st.ss_flags&_SS_DISABLE != 0 ||
+		st.ss_sp != mp.gsignal.stack.lo ||
+		st.ss_size != mp.gsignal.stack.hi-mp.gsignal.stack.lo {
+		throw("sigaltstack mismatch")
+	}
 }
 
 // Called from dropm to undo the effect of an minit.
@@ -373,13 +513,27 @@ func sigtramp()
 //go:nowritebarrierrec
 func setsig(i uint32, fn uintptr) {
 	var sa sigactiont
-	sa.sa_flags = _SA_SIGINFO | _SA_ONSTACK | _SA_RESTART
+	// glibc-hurd restores registers from struct sigcontext, not from the
+	// ucontext_t supplied to SA_SIGINFO handlers. Use the traditional
+	// handler ABI so runtime signal-frame changes take effect.
+	sa.sa_flags = _SA_ONSTACK | _SA_RESTART
 	sa.sa_mask = sigset_all
 	if fn == abi.FuncPCABIInternal(sighandler) { // matches the callers in signal_unix.go
 		fn = abi.FuncPCABI0(sigtramp)
 	}
 	sa.sa_handler = fn
-	sigaction(uintptr(i), &sa, nil)
+	if sigaction(uintptr(i), &sa, nil) != 0 {
+		throw("sigaction")
+	}
+	if fn == abi.FuncPCABI0(sigtramp) {
+		var installed sigactiont
+		if sigaction(uintptr(i), nil, &installed) != 0 {
+			throw("sigaction")
+		}
+		if installed.sa_flags&_SA_ONSTACK == 0 {
+			throw("sigaction missing SA_ONSTACK")
+		}
+	}
 }
 
 //go:nosplit

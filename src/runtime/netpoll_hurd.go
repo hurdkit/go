@@ -17,6 +17,22 @@ import (
 
 const netpollMaxWatch = 1024 // bounded watched-fd set; see above
 
+// netpollSpinMax is the longest wait that the runtime performs by
+// spinning on the monotonic clock instead of by polling.
+//
+// Hurd's poll(2) rounds its timeout up to the granularity of the Mach
+// clock tick, which is about 20ms (measured on the reference
+// configuration: a poll with a 1ms timeout returns after 20ms). The
+// runtime's timers have to be more precise than that: a timer that is
+// due in a microsecond must not fire tens of milliseconds late. Short
+// waits are therefore done by spinning, which is accurate to a few
+// microseconds, at the cost of burning CPU while the runtime waits.
+const netpollSpinMax = 20 * 1e6 // ns
+
+// netpollSpinCheck is the time between the checks for a pending
+// netpollBreak while spinning.
+const netpollSpinCheck = 50 * 1e3 // ns
+
 type netpollWatch struct {
 	pd   *pollDesc
 	fd   uintptr
@@ -27,18 +43,44 @@ type netpollWatch struct {
 var (
 	netpollWatches  *netpollWatch // protected by netpollLock
 	netpollLock     mutex
-	netpollSelfPipe [2]int32 // [0] read end polled by netpoll, [1] written by netpollbreak
+	netpollPollLock mutex         // serializes use of the shared poll buffers
+	netpollSelfPipe [2]int32      // [0] read end polled by netpoll, [1] written by netpollbreak
 	netpollWakeSig  atomic.Uint32
+
+	// Filled in by netpollinitPipe, which runs on the system stack.
+	netpollPipeR, netpollPipeW, netpollPipeErrno int32
+
+	// The system stack cannot grow, so the watch arrays must not be part of
+	// netpoll's stack frame. netpollPollLock allows one poller to use them
+	// at a time.
+	netpollFds [netpollMaxWatch + 1]pollfd
+	netpollPds [netpollMaxWatch]taggedWatch
 )
 
+// netpollinit creates the self-pipe that the runtime uses to wake up the
+// poller.
+//
+// The pipe is created on the system stack. Hurd's glibc implements pipe2
+// with socketpair, and the socket-server lookup in that path needs more
+// stack than a goroutine stack keeps free below the current frame. A libc
+// frame that reaches past the goroutine stack's low bound overwrites the
+// stack of an adjacent goroutine.
 func netpollinit() {
-	r, w, errno := pipe2(_O_NONBLOCK)
-	if errno != 0 {
-		println("runtime: pipe2 failed with", errno)
+	systemstack(netpollinitPipe)
+	if netpollPipeErrno != 0 {
+		println("runtime: pipe2 failed with", netpollPipeErrno)
 		throw("runtime: netpollinit failed")
 	}
-	netpollSelfPipe[0] = r
-	netpollSelfPipe[1] = w
+	netpollSelfPipe[0] = netpollPipeR
+	netpollSelfPipe[1] = netpollPipeW
+}
+
+// netpollinitPipe creates the netpoll self-pipe. It must run on the system
+// stack; see netpollinit.
+//
+//go:systemstack
+func netpollinitPipe() {
+	netpollPipeR, netpollPipeW, netpollPipeErrno = pipe2(_O_NONBLOCK)
 }
 
 func netpollIsPollDescriptor(fd uintptr) bool {
@@ -127,25 +169,30 @@ func netpoll(delay int64) (gList, int32) {
 		// 1e9 ms == ~11.5 days.
 		waitms = 1e9
 	}
+	lock(&netpollPollLock)
+	toRun, delta := netpollPoll(waitms, delay)
+	unlock(&netpollPollLock)
+	return toRun, delta
+}
+
+func netpollPoll(waitms int32, delay int64) (gList, int32) {
 	var toRun gList
 	delta := int32(0)
-	var fds [netpollMaxWatch + 1]pollfd
-	var pds [netpollMaxWatch]taggedWatch
 retry:
 	lock(&netpollLock)
 	n := 0
-	fds[0].fd = int32(netpollSelfPipe[0])
-	fds[0].events = _POLLIN
+	netpollFds[0].fd = int32(netpollSelfPipe[0])
+	netpollFds[0].events = _POLLIN
 	n = 1
 	for w := netpollWatches; w != nil && n <= netpollMaxWatch; w = w.next {
-		fds[n].fd = int32(w.fd)
-		fds[n].events = _POLLIN | _POLLOUT
-		pds[n-1].pd = w.pd
-		pds[n-1].seq = w.seq
+		netpollFds[n].fd = int32(w.fd)
+		netpollFds[n].events = _POLLIN | _POLLOUT
+		netpollPds[n-1].pd = w.pd
+		netpollPds[n-1].seq = w.seq
 		n++
 	}
 	unlock(&netpollLock)
-	r := poll(&fds[0], uintptr(n), waitms)
+	r := netpollWait(&netpollFds[0], uintptr(n), waitms, delay)
 	if r < 0 {
 		if r == -_EINTR {
 			// If a timed sleep was interrupted, just return to
@@ -158,7 +205,7 @@ retry:
 		println("runtime: poll failed with", -r)
 		throw("runtime: netpoll failed")
 	}
-	if fds[0].revents&_POLLIN != 0 {
+	if netpollFds[0].revents&_POLLIN != 0 {
 		// netpollBreak woke us; drain the self-pipe. Only read when
 		// blocking, as in the epoll implementation.
 		if delay != 0 {
@@ -168,11 +215,11 @@ retry:
 		}
 	}
 	for i := 1; i < n; i++ {
-		revents := fds[i].revents
+		revents := netpollFds[i].revents
 		if revents == 0 {
 			continue
 		}
-		tw := pds[i-1]
+		tw := netpollPds[i-1]
 		var mode int32
 		if revents&(_POLLIN|_POLLHUP|_POLLERR|_POLLNVAL) != 0 {
 			mode += 'r'
@@ -189,6 +236,43 @@ retry:
 		}
 	}
 	return toRun, delta
+}
+
+// netpollWait waits until one of the descriptors in fds is ready or
+// until the timeout expires, and returns the number of ready
+// descriptors.
+//
+// Hurd's poll(2) rounds its timeout up to the granularity of the Mach
+// clock tick, which is about 20ms, so a wait that is due sooner is done
+// by spinning on the monotonic clock instead. The self-pipe is checked
+// while spinning, so that a netpollBreak is not delayed by the spin.
+//
+// Like netpollPoll, this runs on the system stack.
+func netpollWait(fds *pollfd, n uintptr, waitms int32, delay int64) int32 {
+	if waitms <= 0 || delay > netpollSpinMax {
+		return poll(fds, n, waitms)
+	}
+	deadline := nanotime() + delay
+	nextCheck := int64(0)
+	for {
+		now := nanotime()
+		if now >= deadline {
+			break
+		}
+		if now >= nextCheck {
+			var buf [16]byte
+			r := read(netpollSelfPipe[0], noescape(unsafe.Pointer(&buf[0])), int32(len(buf)))
+			if r > 0 {
+				// netpollBreak was called and the self-pipe has
+				// been drained; report the wakeup to the caller.
+				netpollWakeSig.Store(0)
+				break
+			}
+			nextCheck = now + netpollSpinCheck
+		}
+	}
+	// Collect the descriptors that are ready now.
+	return poll(fds, n, 0)
 }
 
 // taggedWatch pairs a pollDesc with the fdseq captured at registration.

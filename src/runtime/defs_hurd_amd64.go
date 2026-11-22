@@ -12,8 +12,8 @@
 // mirrors below match those offsets exactly:
 //   sizeof(sigset_t)=8, sizeof(struct sigaction)=24 (sa_handler@0,
 //   sa_mask@8, sa_flags@16), sizeof(stack_t)=24 (ss_sp@0, ss_size@8,
-//   ss_flags@16), sizeof(ucontext_t)=848 (uc_flags@0, uc_link@8,
-//   uc_stack@16, uc_mcontext@40, uc_sigmask@296), sizeof(siginfo_t)=56.
+//   ss_flags@16), sizeof(siginfo_t)=56, sizeof(struct sigcontext)=336
+//   (sc_error@24, sc_r8@32, sc_rip@160, sc_ursp@184).
 //
 // Deliberate differences from Linux (do not "fix" by copying linux values):
 // signal numbers (SIGUSR1=30, SIGCHLD=20, SIGURG=16, ...), the Hurd error_t
@@ -33,7 +33,7 @@ const (
 	_SIGQUIT   = 3
 	_SIGILL    = 4
 	_SIGTRAP   = 5
-	_SIGABRT   = 6  // _SIGIOT == _SIGABRT
+	_SIGABRT   = 6 // _SIGIOT == _SIGABRT
 	_SIGEMT    = 7
 	_SIGFPE    = 8
 	_SIGKILL   = 9
@@ -79,13 +79,13 @@ const (
 	_ITIMER_PROF    = 2
 
 	// <sys/mman.h>
-	_PROT_NONE  = 0x0
-	_PROT_EXEC  = 0x1
-	_PROT_WRITE = 0x2
-	_PROT_READ  = 0x4
-	_MAP_PRIVATE  = 0x0
-	_MAP_ANON     = 0x2
-	_MAP_FIXED    = 0x100
+	_PROT_NONE   = 0x0
+	_PROT_EXEC   = 0x1
+	_PROT_WRITE  = 0x2
+	_PROT_READ   = 0x4
+	_MAP_PRIVATE = 0x0
+	_MAP_ANON    = 0x2
+	_MAP_FIXED   = 0x100
 
 	// <fcntl.h>
 	_O_RDONLY   = 0x1
@@ -97,17 +97,17 @@ const (
 
 	// <errno.h>: Hurd error_t values are 0x40000000 | index, not the
 	// small Linux errno numbers.
-	_EINTR     = 0x40000004
-	_EDEADLK   = 0x4000000b
-	_EACCES    = 0x4000000d
-	_ENOMEM    = 0x4000000c
-	_EFAULT    = 0x4000000e
-	_EBUSY     = 0x40000010
-	_EEXIST    = 0x40000011
-	_EINVAL    = 0x40000016
-	_EAGAIN    = 0x40000023
-	_ENOSYS    = 0x4000004e
-	_ENOTSUP   = 0x40000076
+	_EINTR   = 0x40000004
+	_EDEADLK = 0x4000000b
+	_EACCES  = 0x4000000d
+	_ENOMEM  = 0x4000000c
+	_EFAULT  = 0x4000000e
+	_EBUSY   = 0x40000010
+	_EEXIST  = 0x40000011
+	_EINVAL  = 0x40000016
+	_EAGAIN  = 0x40000023
+	_ENOSYS  = 0x4000004e
+	_ENOTSUP = 0x40000076
 
 	// <sys/mman.h>: MADV_* (MADV_FREE/MADV_DONTDUMP do not exist on Hurd)
 	_MADV_DONTNEED = 4
@@ -126,17 +126,21 @@ const (
 	// <pthread.h>
 	_PTHREAD_CREATE_DETACHED = 1
 
-	// <signal.h> si_code values (userspace constants, same values as the
-	// BSD/Linux convention; dumped from the cross toolchain's signal.h)
-	_FPE_INTDIV = 1
-	_FPE_INTOVF = 2
-	_FPE_FLTDIV = 3
-	_FPE_FLTOVF = 4
-	_FPE_FLTUND = 5
-	_FPE_FLTINV = 7
+	// <signal.h> POSIX si_code values used by the runtime.
+	_FPE_INTDIV  = 1
+	_FPE_INTOVF  = 2
+	_FPE_FLTDIV  = 3
+	_FPE_FLTOVF  = 4
+	_FPE_FLTUND  = 5
+	_FPE_FLTINV  = 7
 	_BUS_ADRERR  = 2
 	_SEGV_MAPERR = 1
 	_SEGV_ACCERR = 2
+
+	// <signal.h> legacy sigcode values used by Hurd's traditional
+	// signal handler ABI. These differ from the POSIX values above.
+	_HURD_FPE_INTOVF_TRAP  = 0x1
+	_HURD_FPE_INTDIV_FAULT = 0x2
 )
 
 // pollfd mirrors struct pollfd (fd@0, events@4, revents@6, size 8).
@@ -150,8 +154,8 @@ type pollfd struct {
 // NSIG=33).
 type sigset [1]uint64
 
-// siginfo mirrors <signal.h> siginfo_t (sizeof 56); only the fields the
-// runtime reads are named.
+// siginfo mirrors <signal.h> siginfo_t (sizeof 56). The runtime uses
+// si_band to carry Hurd's legacy sigcode through the Go signal trampoline.
 type siginfo struct {
 	si_signo  int32
 	si_errno  int32
@@ -161,15 +165,17 @@ type siginfo struct {
 	_         [4]byte
 	si_addr   uint64
 	si_status int32
-	_         [12]byte
+	_         [4]byte
+	si_band   int64
+	si_value  uint64
 }
 
 // stackt mirrors <signal.h> stack_t (ss_sp@0, ss_size@8, ss_flags@16).
 type stackt struct {
-	ss_sp     uintptr
-	ss_size   uintptr
-	ss_flags  int32
-	_         [4]byte
+	ss_sp    uintptr
+	ss_size  uintptr
+	ss_flags int32
+	_        [4]byte
 }
 
 // sigactiont mirrors struct sigaction (sa_handler@0, sa_mask@8, sa_flags@16;
@@ -203,45 +209,39 @@ func (tv *timeval) set_usec(x int32) {
 	tv.tv_usec = int64(x % 1000000)
 }
 
-// ucontext/mcontext mirror <ucontext_t>. Only gregs is read by the runtime;
-// the fpregs/__reserved tail of uc_mcontext and the padding after uc_sigmask
-// are omitted.
-type mcontext struct {
-	gregs [23]uint64
+// sigcontext mirrors the register-bearing prefix of Hurd's struct
+// sigcontext. glibc restores registers from this structure during
+// sigreturn, so the runtime must modify it directly instead of using the
+// ucontext_t passed to SA_SIGINFO handlers.
+type sigcontext struct {
+	sc_onstack    int32
+	_             [4]byte
+	sc_mask       sigset
+	sc_reply_port uint32
+	sc_intr_port  uint32
+	sc_error      int32
+	sc_pad1       int32
+	sc_r8         uint64
+	sc_r9         uint64
+	sc_r10        uint64
+	sc_r11        uint64
+	sc_r12        uint64
+	sc_r13        uint64
+	sc_r14        uint64
+	sc_r15        uint64
+	sc_rdi        uint64
+	sc_rsi        uint64
+	sc_rbp        uint64
+	sc_rsp        uint64
+	sc_rbx        uint64
+	sc_rdx        uint64
+	sc_rcx        uint64
+	sc_rax        uint64
+	sc_rip        uint64
+	sc_cs         uint32
+	_             [4]byte
+	sc_rfl        uint64
+	sc_ursp       uint64
+	sc_ss         uint32
+	_             [4]byte
 }
-
-type ucontext struct {
-	uc_flags    uint64
-	uc_link     uint64
-	uc_stack    stackt
-	uc_mcontext mcontext
-	// uc_sigmask@296 and the rest of the 848-byte struct are unused
-}
-
-// REG_* greg indexes, in Hurd <sys/ucontext.h> order. Not the Linux order:
-// e.g. REG_RSP=11, REG_RAX=15.
-const (
-	_REG_R8      = 0
-	_REG_R9      = 1
-	_REG_R10     = 2
-	_REG_R11     = 3
-	_REG_R12     = 4
-	_REG_R13     = 5
-	_REG_R14     = 6
-	_REG_R15     = 7
-	_REG_RDI     = 8
-	_REG_RSI     = 9
-	_REG_RBP     = 10
-	_REG_RSP     = 11
-	_REG_RBX     = 12
-	_REG_RDX     = 13
-	_REG_RCX     = 14
-	_REG_RAX     = 15
-	_REG_RIP     = 16
-	_REG_CS      = 17
-	_REG_RFL     = 18
-	_REG_ERR     = 19
-	_REG_TRAPNO  = 20
-	_REG_OLDMASK = 21
-	_REG_CR2     = 22
-)

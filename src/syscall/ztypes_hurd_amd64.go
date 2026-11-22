@@ -74,6 +74,14 @@ type Statfs_t struct {
 	Spare     [3]uint32
 	Pad_cgo_0 [4]byte
 }
+type Flock_t struct {
+	Type      int16
+	Whence    int16
+	Start     int64
+	Len       int64
+	Pid       int32
+	Pad_cgo_0 [4]byte
+}
 
 const (
 	sizeofStat_t   = 0xc0

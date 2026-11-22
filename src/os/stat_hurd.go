@@ -41,3 +41,8 @@ func fillFileStatFromSys(fs *fileStat, name string) {
 		fs.mode |= ModeSticky
 	}
 }
+
+// For testing.
+func atime(fi FileInfo) time.Time {
+	return time.Unix(fi.Sys().(*syscall.Stat_t).Atim.Unix())
+}

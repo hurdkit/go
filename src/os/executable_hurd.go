@@ -6,11 +6,19 @@
 
 package os
 
-import "syscall"
+import "internal/stringslite"
 
-// executable returns the path of the running binary. Hurd glibc has no
-// /proc/self/exe and no sysctl, so the path is not discoverable yet;
-// report ENOSYS until a proc-server-backed lookup is wired in.
+// executable returns the path of the running binary.
+//
+// Hurd's proc server exposes the running executable as the /proc/self/exe
+// symlink, so the Linux approach works. Unlike argv[0], the link cannot be
+// forged by the caller, which os.Executable's callers rely on.
 func executable() (string, error) {
-	return "", syscall.ENOSYS
+	path, err := Readlink("/proc/self/exe")
+	if err != nil {
+		return "", err
+	}
+	// When the executable has been deleted then Readlink returns a
+	// path appended with " (deleted)".
+	return stringslite.TrimSuffix(path, " (deleted)"), nil
 }

@@ -100,7 +100,7 @@ func TestFcntlFlock(t *testing.T) {
 		}
 
 		cmd := exec.Command(testenv.Executable(t), "-test.run=^TestFcntlFlock$")
-		cmd.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1")
+		cmd.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1", "GO_WANT_HELPER_PROCESS_FLOCK_PATH="+name)
 		cmd.ExtraFiles = []*os.File{f}
 		out, err := cmd.CombinedOutput()
 		if len(out) > 0 || err != nil {
@@ -112,12 +112,30 @@ func TestFcntlFlock(t *testing.T) {
 		// make sure the child lock is conflicting with the parent lock
 		got.Start--
 		got.Len++
-		if err := syscall.FcntlFlock(3, syscall.F_GETLK, &got); err != nil {
+		fd := uintptr(3)
+		if runtime.GOOS == "hurd" {
+			// Hurd records POSIX locks on the file description rather than
+			// the process. An inherited descriptor therefore shares the
+			// parent's lock and reports no conflict. Reopen the file to get
+			// an independent file description for the F_GETLK round trip.
+			name := os.Getenv("GO_WANT_HELPER_PROCESS_FLOCK_PATH")
+			opened, err := syscall.Open(name, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatalf("Open failed: %v", err)
+			}
+			defer syscall.Close(opened)
+			fd = uintptr(opened)
+		}
+		if err := syscall.FcntlFlock(fd, syscall.F_GETLK, &got); err != nil {
 			t.Fatalf("FcntlFlock(F_GETLK) failed: %v", err)
 		}
 		flock.Pid = int32(syscall.Getppid())
 		// Linux kernel always set Whence to 0
 		flock.Whence = 0
+		if runtime.GOOS == "hurd" {
+			// Hurd reports the locking file description, not the process.
+			flock.Pid = -1
+		}
 		if got.Type == flock.Type && got.Start == flock.Start && got.Len == flock.Len && got.Pid == flock.Pid && got.Whence == flock.Whence {
 			os.Exit(0)
 		}

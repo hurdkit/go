@@ -109,10 +109,14 @@ x_cgo_getstackbound(uintptr bounds[2])
 	addr = pthread_get_stackaddr_np(pthread_self());
 	size = pthread_get_stacksize_np(pthread_self());
 	addr = (void*)((uintptr)addr - size); // convert to low address
-#elif defined(__GLIBC__) || defined(__BIONIC__) || (defined(__sun) && !defined(__illumos__))
+#elif (defined(__GLIBC__) && !defined(__GNU__)) || defined(__BIONIC__) || (defined(__sun) && !defined(__illumos__))
 	// pthread_getattr_np is a GNU extension supported in glibc.
 	// Solaris is not glibc but does support pthread_getattr_np
 	// (and the fallback doesn't work...). Illumos does not.
+	// Hurd glibc is excluded: its pthread_getattr_np returns ESRCH
+	// for the main thread (HTL's __pthread_getid lookup misses it),
+	// so the generic zero-bounds path below applies and mstart0
+	// derives the bounds from the running stack.
 	pthread_getattr_np(pthread_self(), &attr);  // GNU extension
 	pthread_attr_getstack(&attr, &addr, &size); // low address
 #elif defined(__illumos__)

@@ -1,10 +1,13 @@
-// sigctxt for GNU/Hurd x86-64: the C-ABI ucontext_t pointer delivered by
-// glibc's signal trampoline, mirrored via the offsets in defs_hurd_amd64.go
-// (modeled on runtime/signal_freebsd_amd64.go).
+// Signal context support for GNU/Hurd x86-64.
 //
-// Hurd gregs has no fs/gs slots (the 23-entry list ends at REG_CR2), so
-// those accessors return 0; the generic unix signal code does not need them
-// on this port.
+// glibc-hurd restores registers from struct sigcontext during sigreturn.
+// Changes made to the ucontext_t supplied to an SA_SIGINFO handler are
+// ignored, so the runtime uses Hurd's traditional handler ABI:
+//
+//	void handler(int signal, int code, struct sigcontext *context)
+//
+// The Go signal trampoline therefore passes the legacy sigcode separately
+// and interprets the third argument as a struct sigcontext.
 
 package runtime
 
@@ -17,40 +20,65 @@ type sigctxt struct {
 
 //go:nosplit
 //go:nowritebarrierrec
-func (c *sigctxt) regs() *mcontext {
-	return (*mcontext)(unsafe.Pointer(&(*ucontext)(c.ctxt).uc_mcontext))
+func (c *sigctxt) regs() *sigcontext {
+	return (*sigcontext)(c.ctxt)
 }
 
-func (c *sigctxt) rax() uint64 { return c.regs().gregs[_REG_RAX] }
-func (c *sigctxt) rbx() uint64 { return c.regs().gregs[_REG_RBX] }
-func (c *sigctxt) rcx() uint64 { return c.regs().gregs[_REG_RCX] }
-func (c *sigctxt) rdx() uint64 { return c.regs().gregs[_REG_RDX] }
-func (c *sigctxt) rdi() uint64 { return c.regs().gregs[_REG_RDI] }
-func (c *sigctxt) rsi() uint64 { return c.regs().gregs[_REG_RSI] }
-func (c *sigctxt) rbp() uint64 { return c.regs().gregs[_REG_RBP] }
-func (c *sigctxt) rsp() uint64 { return c.regs().gregs[_REG_RSP] }
-func (c *sigctxt) r8() uint64  { return c.regs().gregs[_REG_R8] }
-func (c *sigctxt) r9() uint64  { return c.regs().gregs[_REG_R9] }
-func (c *sigctxt) r10() uint64 { return c.regs().gregs[_REG_R10] }
-func (c *sigctxt) r11() uint64 { return c.regs().gregs[_REG_R11] }
-func (c *sigctxt) r12() uint64 { return c.regs().gregs[_REG_R12] }
-func (c *sigctxt) r13() uint64 { return c.regs().gregs[_REG_R13] }
-func (c *sigctxt) r14() uint64 { return c.regs().gregs[_REG_R14] }
-func (c *sigctxt) r15() uint64 { return c.regs().gregs[_REG_R15] }
+func (c *sigctxt) rax() uint64 { return c.regs().sc_rax }
+func (c *sigctxt) rbx() uint64 { return c.regs().sc_rbx }
+func (c *sigctxt) rcx() uint64 { return c.regs().sc_rcx }
+func (c *sigctxt) rdx() uint64 { return c.regs().sc_rdx }
+func (c *sigctxt) rdi() uint64 { return c.regs().sc_rdi }
+func (c *sigctxt) rsi() uint64 { return c.regs().sc_rsi }
+func (c *sigctxt) rbp() uint64 { return c.regs().sc_rbp }
+func (c *sigctxt) rsp() uint64 { return c.regs().sc_ursp }
+func (c *sigctxt) r8() uint64  { return c.regs().sc_r8 }
+func (c *sigctxt) r9() uint64  { return c.regs().sc_r9 }
+func (c *sigctxt) r10() uint64 { return c.regs().sc_r10 }
+func (c *sigctxt) r11() uint64 { return c.regs().sc_r11 }
+func (c *sigctxt) r12() uint64 { return c.regs().sc_r12 }
+func (c *sigctxt) r13() uint64 { return c.regs().sc_r13 }
+func (c *sigctxt) r14() uint64 { return c.regs().sc_r14 }
+func (c *sigctxt) r15() uint64 { return c.regs().sc_r15 }
 
 //go:nosplit
 //go:nowritebarrierrec
-func (c *sigctxt) rip() uint64 { return c.regs().gregs[_REG_RIP] }
+func (c *sigctxt) rip() uint64 { return c.regs().sc_rip }
 
-func (c *sigctxt) rflags() uint64 { return c.regs().gregs[_REG_RFL] }
-func (c *sigctxt) cs() uint64     { return c.regs().gregs[_REG_CS] }
+func (c *sigctxt) rflags() uint64 { return c.regs().sc_rfl }
+func (c *sigctxt) cs() uint64     { return uint64(c.regs().sc_cs) }
 func (c *sigctxt) fs() uint64     { return 0 }
 func (c *sigctxt) gs() uint64     { return 0 }
-func (c *sigctxt) sigcode() uint64 { return uint64(c.info.si_code) }
+
+func (c *sigctxt) sigcode() uint64 {
+	if c.info.si_code != 0 {
+		return uint64(c.info.si_code)
+	}
+	if c.regs().sc_error != 0 {
+		switch c.info.si_signo {
+		case _SIGSEGV:
+			return _SEGV_MAPERR
+		case _SIGBUS:
+			return _BUS_ADRERR
+		default:
+			return 1
+		}
+	}
+	if c.info.si_signo == _SIGFPE {
+		switch uint64(c.info.si_band) {
+		case _HURD_FPE_INTDIV_FAULT:
+			return _FPE_INTDIV
+		case _HURD_FPE_INTOVF_TRAP:
+			return _FPE_INTOVF
+		}
+	}
+	return uint64(c.info.si_band)
+}
+
 func (c *sigctxt) sigaddr() uint64 { return c.info.si_addr }
 
-func (c *sigctxt) set_rip(x uint64)     { c.regs().gregs[_REG_RIP] = x }
-func (c *sigctxt) set_rsp(x uint64)     { c.regs().gregs[_REG_RSP] = x }
+func (c *sigctxt) set_rip(x uint64)     { c.regs().sc_rip = x }
+func (c *sigctxt) set_rsp(x uint64)     { c.regs().sc_ursp = x }
 func (c *sigctxt) set_sigcode(x uint64) { c.info.si_code = int32(x) }
 func (c *sigctxt) set_sigaddr(x uint64) { c.info.si_addr = x }
 

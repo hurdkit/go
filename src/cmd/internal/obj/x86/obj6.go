@@ -36,6 +36,7 @@ import (
 	"cmd/internal/src"
 	"cmd/internal/sys"
 	"internal/abi"
+	"internal/buildcfg"
 	"log"
 	"math"
 	"path"
@@ -965,6 +966,11 @@ func isZeroArgRuntimeCall(s *obj.LSym) bool {
 	return false
 }
 
+// hurdTLSGOffset is the unused tcbhead_t field reserved for the runtime's
+// g pointer. Go TLS relocations resolve against the executable's PT_TLS
+// block, so they cannot address glibc's thread control block.
+const hurdTLSGOffset = 0x40
+
 // loadG ensures the G is loaded into a register (either CX or REGG),
 // appending instructions to p if necessary. It returns the new last
 // instruction and the G register.
@@ -983,6 +989,14 @@ func loadG(ctxt *obj.Link, cursym *obj.LSym, p *obj.Prog, newprog obj.ProgAlloc)
 	p.As = AMOVQ
 	if ctxt.Arch.PtrSize == 4 {
 		p.As = AMOVL
+	}
+	if buildcfg.GOOS == "hurd" && ctxt.Arch.Family == sys.AMD64 {
+		p.From.Type = obj.TYPE_MEM
+		p.From.Reg = REG_FS
+		p.From.Offset = hurdTLSGOffset
+		p.To.Type = obj.TYPE_REG
+		p.To.Reg = regg
+		return p, regg
 	}
 	p.From.Type = obj.TYPE_MEM
 	p.From.Reg = REG_TLS

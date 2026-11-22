@@ -65,6 +65,13 @@ const (
 	sigSending
 )
 
+// sigNotePipe reports whether the platform implements the signal note with
+// a pipe instead of a semaphore. The pipe-based note is the only one that
+// can be woken up from a signal handler, because writing to a pipe is
+// async-signal-safe while the pthread mutex and condvar used by the
+// semaphore-based note are not.
+const sigNotePipe = GOOS == "darwin" || GOOS == "ios" || GOOS == "hurd"
+
 // sigsend delivers a signal from sighandler to the internal signal delivery queue.
 // It reports whether the signal was sent. If not, the caller typically crashes the program.
 // It runs from the signal handler, so it's limited in what it can do.
@@ -109,7 +116,7 @@ Send:
 			break Send
 		case sigReceiving:
 			if sig.state.CompareAndSwap(sigReceiving, sigIdle) {
-				if GOOS == "darwin" || GOOS == "ios" {
+				if sigNotePipe {
 					sigNoteWakeup(&sig.note)
 					break Send
 				}
@@ -145,7 +152,7 @@ func signal_recv() uint32 {
 				throw("signal_recv: inconsistent state")
 			case sigIdle:
 				if sig.state.CompareAndSwap(sigIdle, sigReceiving) {
-					if GOOS == "darwin" || GOOS == "ios" {
+					if sigNotePipe {
 						sigNoteSleep(&sig.note)
 						break Receive
 					}
@@ -201,7 +208,7 @@ func signal_enable(s uint32) {
 	if !sig.inuse {
 		// This is the first call to signal_enable. Initialize.
 		sig.inuse = true // enable reception of signals; cannot disable
-		if GOOS == "darwin" || GOOS == "ios" {
+		if sigNotePipe {
 			sigNoteSetup(&sig.note)
 		} else {
 			noteclear(&sig.note)

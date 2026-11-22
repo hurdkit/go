@@ -6,42 +6,23 @@
 
 package unix
 
-/*
-#include <stdint.h>
-#include <sys/random.h>
-#include <sys/utsname.h>
-int ioctl(int, unsigned long int, uintptr_t);
-*/
-import "C"
-import "unsafe"
+import (
+	"syscall"
+	"unsafe"
+)
 
 func ioctl(fd int, req uint, arg uintptr) (err error) {
-	r0, er := C.ioctl(C.int(fd), C.ulong(req), C.uintptr_t(arg))
-	if r0 == -1 && er != nil {
-		err = er
-	}
-	return
+	return syscall.Ioctl(fd, req, arg)
 }
 
 func ioctlPtr(fd int, req uint, arg unsafe.Pointer) (err error) {
-	r0, er := C.ioctl(C.int(fd), C.ulong(req), C.uintptr_t(uintptr(arg)))
-	if r0 == -1 && er != nil {
-		err = er
-	}
-	return
+	return syscall.Ioctl(fd, req, uintptr(arg))
 }
 
 // GetRandom fills buf with entropy from libc's getrandom (present in
 // Hurd glibc, GOHURD.md E12), mirroring the Linux x/sys wrapper.
 func GetRandom(buf []byte, flags int) (n int, err error) {
-	if len(buf) == 0 {
-		return 0, nil
-	}
-	r0, er := C.getrandom(unsafe.Pointer(&buf[0]), C.size_t(len(buf)), C.uint(flags))
-	if r0 == -1 && er != nil {
-		return 0, er
-	}
-	return int(r0), nil
+	return syscall.GetRandom(buf, flags)
 }
 
 // Utsname mirrors struct utsname from <sys/utsname.h>: five
@@ -57,9 +38,5 @@ type Utsname struct {
 
 // Uname fills uname with the result of uname(2) over libc.
 func Uname(uname *Utsname) error {
-	r0, er := C.uname((*C.struct_utsname)(unsafe.Pointer(uname)))
-	if r0 != 0 && er != nil {
-		return er
-	}
-	return nil
+	return syscall.Uname((*syscall.Utsname)(unsafe.Pointer(uname)))
 }

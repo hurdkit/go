@@ -55,6 +55,9 @@ var _hurd_imp_11 byte
 //go:cgo_import_static faccessat
 var _hurd_imp_12 byte
 
+//go:cgo_import_static fchdir
+var _hurd_imp_109 byte
+
 //go:cgo_import_static fchmod
 var _hurd_imp_13 byte
 
@@ -322,6 +325,24 @@ var _hurd_imp_101 byte
 //go:cgo_import_static getrandom
 var _hurd_imp_102 byte
 
+//go:cgo_import_static getpgid
+var _hurd_imp_103 byte
+
+//go:cgo_import_static getpgrp
+var _hurd_imp_104 byte
+
+//go:cgo_import_static getpriority
+var _hurd_imp_105 byte
+
+//go:cgo_import_static setpriority
+var _hurd_imp_106 byte
+
+//go:cgo_import_static tcgetpgrp
+var _hurd_imp_107 byte
+
+//go:cgo_import_static tcsetpgrp
+var _hurd_imp_108 byte
+
 // The go_hurd_* helpers themselves live in the syso C object; the
 // trampolines in syscall_hurd_amd64.s reference them directly.
 //go:cgo_import_static go_hurd_accept
@@ -337,11 +358,13 @@ var _hurd_imp_102 byte
 //go:cgo_import_static go_hurd___errno_location
 //go:cgo_import_static go_hurd_execve
 //go:cgo_import_static go_hurd_faccessat
+//go:cgo_import_static go_hurd_fchdir
 //go:cgo_import_static go_hurd_fchmod
 //go:cgo_import_static go_hurd_fchmodat
 //go:cgo_import_static go_hurd_fchown
 //go:cgo_import_static go_hurd_fchownat
 //go:cgo_import_static go_hurd_fcntl
+//go:cgo_import_static go_hurd_fcntl_ptr
 //go:cgo_import_static go_hurd_flock
 //go:cgo_import_static go_hurd_fstat
 //go:cgo_import_static go_hurd_fstatat
@@ -355,6 +378,9 @@ var _hurd_imp_102 byte
 //go:cgo_import_static go_hurd_getgroups
 //go:cgo_import_static go_hurd_gethostname
 //go:cgo_import_static go_hurd_getpagesize
+//go:cgo_import_static go_hurd_getpgid
+//go:cgo_import_static go_hurd_getpgrp
+//go:cgo_import_static go_hurd_getpriority
 //go:cgo_import_static go_hurd_getrandom
 //go:cgo_import_static go_hurd_getpeername
 //go:cgo_import_static go_hurd_getpid
@@ -403,6 +429,7 @@ var _hurd_imp_102 byte
 //go:cgo_import_static go_hurd_sendmsg
 //go:cgo_import_static go_hurd_sendto
 //go:cgo_import_static go_hurd_setgroups
+//go:cgo_import_static go_hurd_setpriority
 //go:cgo_import_static go_hurd_setrlimit
 //go:cgo_import_static go_hurd_setsockopt
 //go:cgo_import_static go_hurd_shutdown
@@ -410,6 +437,8 @@ var _hurd_imp_102 byte
 //go:cgo_import_static go_hurd_socketpair
 //go:cgo_import_static go_hurd_stat
 //go:cgo_import_static go_hurd_symlink
+//go:cgo_import_static go_hurd_tcgetpgrp
+//go:cgo_import_static go_hurd_tcsetpgrp
 //go:cgo_import_static go_hurd_symlinkat
 //go:cgo_import_static go_hurd_truncate
 //go:cgo_import_static go_hurd_umask

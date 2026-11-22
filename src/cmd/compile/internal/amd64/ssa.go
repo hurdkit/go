@@ -23,6 +23,14 @@ import (
 	"internal/buildcfg"
 )
 
+const (
+	// hurdTLSGOffset is offsetof(tcbhead_t, __glibc_padding2[1]) in GNU/Hurd
+	// glibc's x86-64 TCB. The equivalent generic NPTL field is
+	// unused_vgetcpu_cache[1]. Glibc does not use this padding, and %fs:0
+	// must remain the TCB self pointer.
+	hurdTLSGOffset = 0x40
+)
+
 // ssaMarkMoves marks any MOVXconst ops that need to avoid clobbering flags.
 func ssaMarkMoves(s *ssagen.State, b *ssa.Block) {
 	flive := b.FlagsLiveAtEnd
@@ -229,6 +237,18 @@ func memIdx(a *obj.Addr, v *ssa.Value) {
 func getgFromTLS(s *ssagen.State, r int16) {
 	// See the comments in cmd/internal/obj/x86/obj6.go
 	// near CanUse1InsnTLS for a detailed explanation of these instructions.
+	if buildcfg.GOOS == "hurd" {
+		// Go's ELF TLS relocations are resolved against the executable's
+		// PT_TLS block, not glibc's TCB. Address the unused TCB word
+		// directly so compiler and runtime agree on g's location.
+		p := s.Prog(x86.AMOVQ)
+		p.From.Type = obj.TYPE_MEM
+		p.From.Reg = x86.REG_FS
+		p.From.Offset = hurdTLSGOffset
+		p.To.Type = obj.TYPE_REG
+		p.To.Reg = r
+		return
+	}
 	if x86.CanUse1InsnTLS(base.Ctxt) {
 		// MOVQ (TLS), r
 		p := s.Prog(x86.AMOVQ)
