@@ -14,6 +14,8 @@ package syscall
 // through posix_spawn file actions and attributes.
 
 import (
+	"runtime"
+	"strings"
 	"unsafe"
 )
 
@@ -108,6 +110,16 @@ func forkAndExecInChild(argv0 *byte, argv, envv []*byte, chroot *byte, dir *byte
 		dirp = unsafe.Pointer(dir)
 	}
 
+	// Hurd's glibc builds the path it records for the new process from the
+	// working directory of the process that called posix_spawn, ignoring the
+	// chdir file action.  A relative program path would therefore be
+	// recorded, and reported by /proc/self/exe, relative to the parent's
+	// directory instead of the child's.  Hand posix_spawn an absolute path.
+	pathp, err := BytePtrFromString(spawnProgramPath(cString(argv0), cString(dir)))
+	if err != nil {
+		return 0, EINVAL
+	}
+
 	setsid := 0
 	if sys.Setsid {
 		setsid = 1
@@ -122,7 +134,7 @@ func forkAndExecInChild(argv0 *byte, argv, envv []*byte, chroot *byte, dir *byte
 	}
 
 	request := libcSpawnRequest{
-		path:    uintptr(unsafe.Pointer(argv0)),
+		path:    uintptr(unsafe.Pointer(pathp)),
 		argv:    uintptr(unsafe.Pointer(&cargv[0])),
 		envp:    uintptr(unsafe.Pointer(&cenvv[0])),
 		fds:     uintptr(fdp),
@@ -134,8 +146,65 @@ func forkAndExecInChild(argv0 *byte, argv, envv []*byte, chroot *byte, dir *byte
 		ctty:    uintptr(ctty),
 	}
 	r := libcForkExec(uintptr(unsafe.Pointer(&request)))
+	// The request holds the addresses of Go-allocated memory, which the
+	// collector may reclaim once the last reference to it is gone.
+	runtime.KeepAlive(pathp)
+	runtime.KeepAlive(cargv)
+	runtime.KeepAlive(cenvv)
+	runtime.KeepAlive(fds)
 	if r < 0 {
 		return 0, Errno(-r)
 	}
 	return int(r), 0
+}
+
+// spawnProgramPath returns the path of the program to execute.  A relative
+// path is made absolute against the directory the child process runs in,
+// because Hurd's glibc resolves the path of the new program against the
+// working directory of the process that called posix_spawn.  The path is
+// concatenated without cleaning, so that symlinks and ".." keep the
+// physical resolution the file system applies.
+func spawnProgramPath(path, dir string) string {
+	if path == "" || path[0] == '/' {
+		return path
+	}
+
+	base := dir
+	if base == "" {
+		var err error
+		base, err = Getwd()
+		if err != nil {
+			return path
+		}
+	} else if base[0] != '/' {
+		cwd, err := Getwd()
+		if err != nil {
+			return path
+		}
+		base = joinPath(cwd, base)
+	}
+	if base == "" {
+		return path
+	}
+	return joinPath(base, path)
+}
+
+// joinPath appends a relative path to a directory path.
+func joinPath(dir, path string) string {
+	if strings.HasSuffix(dir, "/") {
+		return dir + path
+	}
+	return dir + "/" + path
+}
+
+// cString returns the Go string for a NUL-terminated C string.
+func cString(p *byte) string {
+	if p == nil {
+		return ""
+	}
+	var length int
+	for *(*byte)(unsafe.Add(unsafe.Pointer(p), length)) != 0 {
+		length++
+	}
+	return unsafe.String(p, length)
 }

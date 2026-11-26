@@ -69,8 +69,110 @@ static inline long hurd_spawn_error(int r) {
 	return EIO;
 }
 
+/* Whole-path lookups ride in dir_lookup's inline string_t (1024 bytes on
+   Hurd, hurd/hurd_types.h), so libc silently truncates any longer path
+   and mis-resolves it: ENOENT when the cut lands mid-component, or a
+   match against a different directory whose name shares the truncated
+   prefix.  The *at() family sends one component per RPC and has no such
+   limit, so resolve all but the final tail component-by-component here
+   and let the caller finish with an *at call on (dirfd, tail).
+
+   On success *dirfd_out is a directory fd covering *tail_out (a pointer
+   into path) and *owned_out tells the caller to close it; when the path
+   is short enough the fd is STARTFD itself and nothing needs closing.
+   Magic double-slash prefixes cannot be walked component-wise (the
+   second slash names a translator above the root) and fail with EINVAL.
+   A tail that still exceeds the limit is a single over-long component
+   that no dir_lookup can carry: fail with ENAMETOOLONG. */
+#define GO_HURD_LOOKUP_MAX 1023
+
+static int go_hurd_split_path(int startfd, const char *path, int *dirfd_out,
+			      const char **tail_out, int *owned_out) {
+	int fd = startfd, owned = 0;
+	const char *p = path;
+
+	*dirfd_out = startfd;
+	*tail_out = path;
+	*owned_out = 0;
+	if (strlen(path) <= GO_HURD_LOOKUP_MAX)
+		return 0;
+	if (path[0] == '/' && path[1] == '/') {
+		errno = EINVAL;
+		return -1;
+	}
+	if (path[0] == '/') {
+		fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (fd < 0)
+			return -1;
+		owned = 1;
+		p = path;
+		while (*p == '/')
+			p++;
+	} else {
+		fd = openat(startfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+		if (fd < 0)
+			return -1;
+		owned = 1;
+	}
+	while (strlen(p) > GO_HURD_LOOKUP_MAX) {
+		const char *slash;
+		size_t len;
+		char name[1024];
+		int nfd, saved;
+		while (*p == '/')
+			p++;
+		if (strlen(p) <= GO_HURD_LOOKUP_MAX)
+			break;
+		slash = strchr(p, '/');
+		if (slash == NULL)
+			break;
+		len = (size_t) (slash - p);
+		if (len > sizeof name - 1) {
+			close(fd);
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		memcpy(name, p, len);
+		name[len] = 0;
+		nfd = openat(fd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+		if (nfd < 0) {
+			saved = errno;
+			close(fd);
+			errno = saved;
+			return -1;
+		}
+		close(fd);
+		fd = nfd;
+		p = slash;
+	}
+	while (*p == '/')
+		p++;
+	if (p[0] == '\0')
+		p = ".";
+	else if (strlen(p) > GO_HURD_LOOKUP_MAX) {
+		close(fd);
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	*dirfd_out = fd;
+	*tail_out = p;
+	*owned_out = owned;
+	return 0;
+}
+
 long go_hurd_open(const char *path, int flags, unsigned mode) {
-	return HURD_ERR(open(path, flags, mode));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = openat(dfd, tail, flags, mode);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_close(int fd) { return HURD_ERR(close(fd)); }
@@ -124,42 +226,194 @@ long go_hurd_ioctl(int fd, unsigned long req, unsigned long arg) {
 long go_hurd_fstat(int fd, struct stat *st) { return HURD_ERR(fstat(fd, st)); }
 
 long go_hurd_stat(const char *path, struct stat *st) {
-	return HURD_ERR(stat(path, st));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = fstatat(dfd, tail, st, 0);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_lstat(const char *path, struct stat *st) {
-	return HURD_ERR(lstat(path, st));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = fstatat(dfd, tail, st, AT_SYMLINK_NOFOLLOW);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_fstatat(int dirfd, const char *path, struct stat *st, int flags) {
-	return HURD_ERR(fstatat(dirfd, path, st, flags));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(dirfd, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = fstatat(dfd, tail, st, flags);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_rename(const char *oldpath, const char *newpath) {
-	return HURD_ERR(rename(oldpath, newpath));
+	int ofd, nfd, oowned, nowned;
+	const char *otail, *ntail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, oldpath, &ofd, &otail, &oowned) < 0)
+		return -(long) errno;
+	if (go_hurd_split_path(AT_FDCWD, newpath, &nfd, &ntail, &nowned) < 0) {
+		saved = errno;
+		if (oowned)
+			close(ofd);
+		errno = saved;
+		return -(long) errno;
+	}
+	r = renameat(ofd, otail, nfd, ntail);
+	saved = errno;
+	if (oowned)
+		close(ofd);
+	if (nowned)
+		close(nfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_mkdir(const char *path, unsigned mode) {
-	return HURD_ERR(mkdir(path, mode));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = mkdirat(dfd, tail, mode);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
-long go_hurd_rmdir(const char *path) { return HURD_ERR(rmdir(path)); }
+long go_hurd_rmdir(const char *path) {
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = unlinkat(dfd, tail, AT_REMOVEDIR);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
+}
 
-long go_hurd_unlink(const char *path) { return HURD_ERR(unlink(path)); }
+long go_hurd_unlink(const char *path) {
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = unlinkat(dfd, tail, 0);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
+}
 
 long go_hurd_link(const char *oldpath, const char *newpath) {
-	return HURD_ERR(link(oldpath, newpath));
+	int ofd, nfd, oowned, nowned;
+	const char *otail, *ntail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, oldpath, &ofd, &otail, &oowned) < 0)
+		return -(long) errno;
+	if (go_hurd_split_path(AT_FDCWD, newpath, &nfd, &ntail, &nowned) < 0) {
+		saved = errno;
+		if (oowned)
+			close(ofd);
+		errno = saved;
+		return -(long) errno;
+	}
+	r = linkat(ofd, otail, nfd, ntail, 0);
+	saved = errno;
+	if (oowned)
+		close(ofd);
+	if (nowned)
+		close(nfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
-long go_hurd_symlink(const char *target, const char *link) {
-	return HURD_ERR(symlink(target, link));
+long go_hurd_symlink(const char *target, const char *linkpath) {
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, linkpath, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = symlinkat(target, dfd, tail);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_readlink(const char *path, char *buf, unsigned long n) {
-	return HURD_ERR(readlink(path, buf, n));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = readlinkat(dfd, tail, buf, n);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
-long go_hurd_chdir(const char *path) { return HURD_ERR(chdir(path)); }
+long go_hurd_chdir(const char *path) {
+	int dfd, owned, fd;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	fd = openat(dfd, tail, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	if (fd < 0) {
+		errno = saved;
+		return -(long) errno;
+	}
+	r = fchdir(fd);
+	saved = errno;
+	close(fd);
+	errno = saved;
+	return HURD_ERR(r);
+}
 
 long go_hurd_fchdir(int fd) { return HURD_ERR(fchdir(fd)); }
 
@@ -169,13 +423,35 @@ long go_hurd_getcwd(char *buf, unsigned long n) {
 }
 
 long go_hurd_chmod(const char *path, unsigned mode) {
-	return HURD_ERR(chmod(path, mode));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = fchmodat(dfd, tail, mode, 0);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_fchmod(int fd, unsigned mode) { return HURD_ERR(fchmod(fd, mode)); }
 
 long go_hurd_chown(const char *path, int uid, int gid) {
-	return HURD_ERR(chown(path, uid, gid));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = fchownat(dfd, tail, uid, gid, 0);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_fchown(int fd, int uid, int gid) {
@@ -183,11 +459,40 @@ long go_hurd_fchown(int fd, int uid, int gid) {
 }
 
 long go_hurd_lchown(const char *path, int uid, int gid) {
-	return HURD_ERR(lchown(path, uid, gid));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = fchownat(dfd, tail, uid, gid, AT_SYMLINK_NOFOLLOW);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_truncate(const char *path, long length) {
-	return HURD_ERR(truncate(path, length));
+	int dfd, owned, fd;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	fd = openat(dfd, tail, O_WRONLY | O_CLOEXEC, 0);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	if (fd < 0) {
+		errno = saved;
+		return -(long) errno;
+	}
+	r = ftruncate(fd, length);
+	saved = errno;
+	close(fd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_ftruncate(int fd, long length) {
@@ -250,7 +555,18 @@ long go_hurd_uname(struct utsname *buf) { return HURD_ERR(uname(buf)); }
 
 long go_hurd_utimensat(int dirfd, const char *path,
                        const struct timespec times[2], int flags) {
-	return HURD_ERR(utimensat(dirfd, path, times, flags));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(dirfd, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = utimensat(dfd, tail, times, flags);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_getrusage(int who, struct rusage *ru) {
@@ -430,43 +746,171 @@ long go_hurd_munmap(void *addr, unsigned long length) {
 }
 
 long go_hurd_openat(int dirfd, const char *path, int flags, unsigned mode) {
-	return HURD_ERR(openat(dirfd, path, flags, mode));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(dirfd, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = openat(dfd, tail, flags, mode);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_unlinkat(int dirfd, const char *path, int flags) {
-	return HURD_ERR(unlinkat(dirfd, path, flags));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(dirfd, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = unlinkat(dfd, tail, flags);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_mkdirat(int dirfd, const char *path, unsigned mode) {
-	return HURD_ERR(mkdirat(dirfd, path, mode));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(dirfd, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = mkdirat(dfd, tail, mode);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_fchmodat(int dirfd, const char *path, unsigned mode, int flags) {
-	return HURD_ERR(fchmodat(dirfd, path, mode, flags));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(dirfd, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = fchmodat(dfd, tail, mode, flags);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_fchownat(int dirfd, const char *path, int uid, int gid, int flags) {
-	return HURD_ERR(fchownat(dirfd, path, uid, gid, flags));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(dirfd, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = fchownat(dfd, tail, uid, gid, flags);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
-	return HURD_ERR(renameat(olddirfd, oldpath, newdirfd, newpath));
+	int ofd, nfd, oowned, nowned;
+	const char *otail, *ntail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(olddirfd, oldpath, &ofd, &otail, &oowned) < 0)
+		return -(long) errno;
+	if (go_hurd_split_path(newdirfd, newpath, &nfd, &ntail, &nowned) < 0) {
+		saved = errno;
+		if (oowned)
+			close(ofd);
+		errno = saved;
+		return -(long) errno;
+	}
+	r = renameat(ofd, otail, nfd, ntail);
+	saved = errno;
+	if (oowned)
+		close(ofd);
+	if (nowned)
+		close(nfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
-	return HURD_ERR(linkat(olddirfd, oldpath, newdirfd, newpath, flags));
+	int ofd, nfd, oowned, nowned;
+	const char *otail, *ntail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(olddirfd, oldpath, &ofd, &otail, &oowned) < 0)
+		return -(long) errno;
+	if (go_hurd_split_path(newdirfd, newpath, &nfd, &ntail, &nowned) < 0) {
+		saved = errno;
+		if (oowned)
+			close(ofd);
+		errno = saved;
+		return -(long) errno;
+	}
+	r = linkat(ofd, otail, nfd, ntail, flags);
+	saved = errno;
+	if (oowned)
+		close(ofd);
+	if (nowned)
+		close(nfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_symlinkat(const char *target, int dirfd, const char *linkpath) {
-	return HURD_ERR(symlinkat(target, dirfd, linkpath));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(dirfd, linkpath, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = symlinkat(target, dfd, tail);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_readlinkat(int dirfd, const char *path, char *buf, unsigned long n) {
-	return HURD_ERR(readlinkat(dirfd, path, buf, n));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(dirfd, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = readlinkat(dfd, tail, buf, n);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_faccessat(int dirfd, const char *path, int mode, int flags) {
-	return HURD_ERR(faccessat(dirfd, path, mode, flags));
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(dirfd, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = faccessat(dfd, tail, mode, flags);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
 }
 
 long go_hurd_fsync(int fd) { return HURD_ERR(fsync(fd)); }
@@ -539,7 +983,20 @@ static long go_hurd_fork_exec_impl(struct go_hurd_spawn_request *request) {
 	if (r != 0) goto fail;
 	for (i = 0; i < nfds; i++) {
 		if (request->fds[i] == i) continue;
+		if (request->fds[i] < 0) continue;
 		r = posix_spawn_file_actions_adddup2(&fa, request->fds[i], i);
+		if (r != 0) goto fail;
+	}
+	/* A descriptor of -1 marks a slot that must be closed in the child.
+	   The copies above are made first, because a slot may also be the
+	   source of a copy, and closing it early would invalidate the source. */
+	for (i = 0; i < nfds; i++) {
+		if (request->fds[i] >= 0) continue;
+		/* A slot that is already closed in the parent is closed in the
+		   child as well, and Hurd's spawn implementation fails the
+		   spawn when asked to close a descriptor that is not open. */
+		if (fcntl(i, F_GETFD) == -1 && errno == EBADF) continue;
+		r = posix_spawn_file_actions_addclose(&fa, i);
 		if (r != 0) goto fail;
 	}
 	if (request->dir != NULL) {

@@ -24,6 +24,13 @@ func fixLongPath(path string) string {
 }
 
 func rename(oldname, newname string) error {
+	if handled, err := hurdRename(oldname, newname); handled {
+		if err != nil {
+			return &LinkError{"rename", oldname, newname, err}
+		}
+		return nil
+	}
+
 	fi, err := Lstat(newname)
 	if err == nil && fi.IsDir() {
 		// There are two independent errors this function can return:
@@ -355,6 +362,13 @@ func Truncate(name string, size int64) error {
 // Remove removes the named file or (empty) directory.
 // If there is an error, it will be of type [*PathError].
 func Remove(name string) error {
+	if handled, err := hurdRemove(name); handled {
+		if err != nil {
+			return &PathError{Op: "remove", Path: name, Err: err}
+		}
+		return nil
+	}
+
 	// System call interface forces us to know
 	// whether name is a file or directory.
 	// Try both: it is cheaper on average than

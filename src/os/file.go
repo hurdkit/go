@@ -325,7 +325,11 @@ func (f *File) WriteString(s string) (n int, err error) {
 // bits (before umask).
 // If there is an error, it will be of type [*PathError].
 func Mkdir(name string, perm FileMode) error {
-	longName := fixLongPath(name)
+	resolved, _, err := hurdMkdirPath(name)
+	if err != nil {
+		return &PathError{Op: "mkdir", Path: name, Err: err}
+	}
+	longName := fixLongPath(resolved)
 	e := ignoringEINTR(func() error {
 		return syscall.Mkdir(longName, syscallMode(perm))
 	})

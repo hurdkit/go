@@ -73,13 +73,11 @@ const (
 	// purposes like signal handling. Used on Windows, Plan 9,
 	// and iOS because they do not use a separate stack.
 	//
-	// Hurd uses it for the opposite reason: the runtime calls into
-	// glibc directly from the goroutine stack (see syscall/libc_hurd.c),
-	// and Hurd's RPC stubs and path lookup need more stack than the Go
-	// frames leave behind. Without the extra room the C code runs past
-	// the bottom of the goroutine stack and scribbles over the memory
-	// of neighbouring goroutines. Large libc operations, such as
-	// glibc's posix_spawn, run on a dedicated pthread stack instead.
+	// Hurd also uses this slack for the runtime's own direct libc
+	// wrappers (see runtime/sys_hurd_amd64.s); those wrappers keep local
+	// use small. The syscall package's Hurd helpers run on the M's g0
+	// stack instead, so libc's larger Hurd RPC frames do not consume
+	// this reserved goroutine-stack space.
 	stackSystem = goos.IsWindows*4096 + goos.IsPlan9*512 + goos.IsIos*goarch.IsArm64*1024 + goos.IsHurd*4096
 
 	// The minimum size of stack used by Go code

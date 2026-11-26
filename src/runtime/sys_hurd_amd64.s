@@ -10,9 +10,9 @@
 // FP-relative access. (SP-relative FP addressing is restored before results
 // are written.)
 //
-// Stack caveat: libc runs on the Go stack here; large libc frames can hit
-// the stack guard. Tracked as GOHURD.md S1-adjacent risk; wrappers keep
-// local use small.
+// Stack caveat: these runtime wrappers call libc on the current stack. Keep
+// their local stack use small. The syscall package's heavier libc helpers use
+// runtime·hurdCall6 to run on the M's g0 stack instead.
 //
 // ABI0 results: result slots start after the argument area, whose size is
 // rounded up to the pointer size, so a wrapper taking a single int32 argument
@@ -24,6 +24,104 @@
 
 // Offsetof(siginfo_t, si_band) on GNU/Hurd x86-64.
 #define HURD_SIGINFO_BAND 40
+
+// gosaveHurdSystemStack is the file-local equivalent of
+// gosave_systemstack_switch<> in asm_amd64.s. The original is local to that
+// file, so it cannot be reached from here.
+TEXT gosaveHurdSystemStack<>(SB), NOSPLIT|NOFRAME, $0
+	MOVQ	$runtime·systemstack_switch+8(SB), R9
+	MOVQ	R9, (g_sched+gobuf_pc)(R14)
+	LEAQ	8(SP), R9
+	MOVQ	R9, (g_sched+gobuf_sp)(R14)
+	MOVQ	BP, (g_sched+gobuf_bp)(R14)
+	MOVQ	(g_sched+gobuf_ctxt)(R14), R9
+	TESTQ	R9, R9
+	JZ	2(PC)
+	CALL	runtime·abort(SB)
+	RET
+
+// func hurdCall6(fn, a1, a2, a3, a4, a5, a6 uintptr) int64
+//
+// Call a C function with up to six integer arguments on the M's g0 stack.
+// The syscall package's libc helpers use this so that Hurd RPC stubs and
+// libc's internal helpers cannot overrun the short reserved area below a
+// goroutine stack and corrupt a neighboring goroutine.
+//
+// The caller is assembly in package syscall. It passes the C function
+// pointer and arguments in Go's register ABI; this routine maps them to the
+// SysV ABI before the call. It must be called after entersyscall so the
+// goroutine cannot move its stack while C code is running.
+TEXT runtime·hurdCall6<ABIInternal>(SB), NOSPLIT, $0-64
+	// gosaveHurdSystemStack clobbers R9, and R14 holds the current g.
+	// Keep the sixth C argument and the current g in callee-saved
+	// registers until they have been copied to the g0 stack.
+	MOVQ	R9, R10
+	get_tls(R15)
+	MOVQ	g(R15), R12
+	TESTQ	R12, R12
+	JEQ	direct
+	MOVQ	g_m(R12), R13
+	MOVQ	m_gsignal(R13), R11
+	CMPQ	R12, R11
+	JEQ	direct
+	MOVQ	m_g0(R13), R11
+	CMPQ	R12, R11
+	JEQ	direct
+	MOVQ	m_curg(R13), R11
+	CMPQ	R12, R11
+	JNE	badg
+
+	// Save the goroutine's continuation, then switch to g0.
+	CALL	gosaveHurdSystemStack<>(SB)
+	MOVQ	R11, g(R15)
+	MOVQ	R11, R14
+	MOVQ	(g_sched+gobuf_sp)(R11), SP
+
+	// Keep the original g pointer in g0-stack memory across the C call;
+	// the C callee may clobber every caller-saved register.
+	SUBQ	$32, SP
+	ANDQ	$~15, SP
+	MOVQ	R12, 24(SP)
+
+	// Go ABI: fn AX, a1 BX, a2 CX, a3 DI, a4 SI, a5 R8, a6 R10.
+	// SysV ABI: a1 DI, a2 SI, a3 DX, a4 CX, a5 R8, a6 R9.
+	MOVQ	AX, R11		// fn
+	MOVQ	SI, R13		// save a4 before SI is reused
+	MOVQ	DI, DX		// a3
+	MOVQ	BX, DI		// a1
+	MOVQ	CX, SI		// a2
+	MOVQ	R13, CX		// a4
+	MOVQ	R10, R9		// a6
+	CALL	R11
+	XORPS	X15, X15		// restore Go's zero-register invariant
+
+	MOVQ	24(SP), R12	// original g
+	ADDQ	$32, SP
+	get_tls(R15)
+	MOVQ	R12, g(R15)
+	MOVQ	R12, R14
+	MOVQ	(g_sched+gobuf_sp)(R12), SP
+	MOVQ	(g_sched+gobuf_bp)(R12), BP
+	MOVQ	$0, (g_sched+gobuf_sp)(R12)
+	MOVQ	$0, (g_sched+gobuf_bp)(R12)
+	RET
+
+direct:
+	// Already on an M stack (or during early startup): no stack switch.
+	MOVQ	AX, R11		// fn
+	MOVQ	SI, R13		// save a4 before SI is reused
+	MOVQ	DI, DX		// a3
+	MOVQ	BX, DI		// a1
+	MOVQ	CX, SI		// a2
+	MOVQ	R13, CX		// a4
+	MOVQ	R10, R9		// a6
+	CALL	R11
+	XORPS	X15, X15		// restore Go's zero-register invariant
+	RET
+
+badg:
+	CALL	runtime·badsystemstack(SB)
+	INT	$3
 
 // void runtime·exit(int32 code)
 TEXT runtime·exit(SB), NOSPLIT, $0-4
@@ -523,6 +621,17 @@ TEXT runtime·pthread_attr_setstack(SB), NOSPLIT, $0-28
 	CALL	pthread_attr_setstack(SB)
 	MOVQ	BX, SP
 	MOVL	AX, ret+24(FP)
+	RET
+
+// int32 runtime·pthread_attr_setstacksize(byte* attr, uintptr size)
+TEXT runtime·pthread_attr_setstacksize(SB), NOSPLIT, $0-20
+	MOVQ	attr+0(FP), DI
+	MOVQ	size+8(FP), SI
+	MOVQ	SP, BX
+	ANDQ	$-16, SP
+	CALL	pthread_attr_setstacksize(SB)
+	MOVQ	BX, SP
+	MOVL	AX, ret+16(FP)
 	RET
 
 // int32 runtime·pthread_attr_destroy(byte* attr)

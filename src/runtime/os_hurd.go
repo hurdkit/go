@@ -35,6 +35,20 @@ type mOS struct {
 // pthreadAttrSize is sizeof(pthread_attr_t) in Hurd glibc.
 const pthreadAttrSize = 48
 
+// hurdSystemStackSize is the pthread stack used for each M's g0 stack.
+// Hurd's pthread attribute reports a zero stack size, and mstart0 needs a
+// non-zero provisional size before minit can query the real bounds. One
+// megabyte also leaves room for the libc helpers that the syscall package
+// runs on g0; their Hurd RPC stubs and libc internals use far more stack
+// than a goroutine's reserved C-code slack.
+const hurdSystemStackSize = 1 << 20
+
+// hurdCall6 is implemented in sys_hurd_amd64.s. It is called from the
+// syscall package's assembly trampolines, not from Go code.
+//
+//go:linknamestd hurdCall6
+func hurdCall6(fn, a1, a2, a3, a4, a5, a6 uintptr) int64
+
 // libc wrappers implemented in sys_hurd_amd64.s.
 //
 //go:noescape
@@ -63,6 +77,9 @@ func pthread_attr_init(attr *byte) int32
 
 //go:noescape
 func pthread_attr_setstack(attr *byte, stack uintptr, size uintptr) int32
+
+//go:noescape
+func pthread_attr_setstacksize(attr *byte, size uintptr) int32
 
 //go:noescape
 func pthread_attr_setdetachstate(attr *byte, state int32) int32
@@ -325,7 +342,12 @@ func newosproc(mp *m) {
 		throw("pthread_attr_setdetachstate")
 	}
 	// pthread allocates the g0 stack (mStackIsSystemAllocated); mstart0
-	// derives the stack bounds from the size, as on Darwin.
+	// derives the stack bounds from the size, as on Darwin. Hurd's default
+	// attribute has a zero stack size, so set an explicit size before
+	// creating the thread.
+	if err := pthread_attr_setstacksize(&attr[0], hurdSystemStackSize); err != 0 {
+		throw("pthread_attr_setstacksize")
+	}
 	var stacksize uintptr
 	if err := pthread_attr_getstacksize(&attr[0], &stacksize); err != 0 {
 		throw("pthread_attr_getstacksize")

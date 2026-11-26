@@ -126,12 +126,20 @@ func errnostr(e Errno) string {
 // <sys/wait.h> use the same layout (__W_EXITCODE = ret<<8|sig).
 type WaitStatus uint32
 
-func (w WaitStatus) Exited() bool       { return w&0x7F == 0 }
-func (w WaitStatus) Signaled() bool     { return w&0x7F != 0 && w&0x7F != 0x7F }
-func (w WaitStatus) Stopped() bool      { return w&0xFF == 0x7F }
-func (w WaitStatus) Continued() bool    { return w == 0xFFFF }
-func (w WaitStatus) CoreDump() bool     { return w&0x80 != 0 }
-func (w WaitStatus) ExitStatus() int    { return int(w>>8) & 0xFF }
+func (w WaitStatus) Exited() bool    { return w&0x7F == 0 }
+func (w WaitStatus) Signaled() bool  { return w&0x7F != 0 && w&0x7F != 0x7F }
+func (w WaitStatus) Stopped() bool   { return w&0xFF == 0x7F }
+func (w WaitStatus) Continued() bool { return w == 0xFFFF }
+func (w WaitStatus) CoreDump() bool  { return w&0x80 != 0 }
+func (w WaitStatus) ExitStatus() int {
+	// A process that did not exit normally has no exit code.  Reporting
+	// zero for it would make a signalled process look like a successful
+	// one to callers such as os.ProcessState.Success.
+	if !w.Exited() {
+		return -1
+	}
+	return int(w>>8) & 0xFF
+}
 func (w WaitStatus) Signal() Signal     { return Signal(w & 0x7F) }
 func (w WaitStatus) StopSignal() Signal { return Signal(w>>8) & 0xFF }
 func (w WaitStatus) TrapCause() int     { return -1 }
@@ -417,6 +425,20 @@ func Fchdir(fd int) (err error) {
 }
 
 func Seek(fd int, offset int64, whence int) (newoffset int64, err error) {
+	if pos, ok := dirPosLookup(fd); ok {
+		// The getdirentries emulation keeps the directory position in Go
+		// instead of in the descriptor, so a seek has to be applied to the
+		// tracked entry index. Like Linux, a directory may only be
+		// rewound; any other seek fails with EISDIR.
+		switch {
+		case whence == 0 && offset == 0: // SEEK_SET
+			dirPosSet(fd, 0)
+			return 0, nil
+		case whence == 1 && offset == 0: // SEEK_CUR
+			return pos, nil
+		}
+		return 0, EISDIR
+	}
 	r := libcLseek(uintptr(fd), uintptr(offset), uintptr(whence))
 	if r < 0 {
 		return int64(r), Errno(-r)
@@ -941,6 +963,15 @@ func dirPosGet(fd int) int64 {
 	dirPosMu.Lock()
 	defer dirPosMu.Unlock()
 	return dirPos[fd]
+}
+
+// dirPosLookup returns the tracked read position of fd and whether fd is
+// known to be a directory that Go has been reading.
+func dirPosLookup(fd int) (int64, bool) {
+	dirPosMu.Lock()
+	defer dirPosMu.Unlock()
+	pos, ok := dirPos[fd]
+	return pos, ok
 }
 
 func dirPosSet(fd int, pos int64) {

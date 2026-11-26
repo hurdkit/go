@@ -1,10 +1,36 @@
 // netpoll for GNU/Hurd x86-64, built on poll(2) (GOHURD.md §4.2): Hurd
 // glibc has no epoll (verified: no epoll_create outside the Linux sysdeps
 // of the cross toolchain's glibc), so the runtime tracks the watched set
-// itself and calls poll(2) on it each round. Level-triggered poll makes
-// netpollarm a no-op; the O(n) rebuild per round is the accepted v1 cost
-// (GOHURD.md S4). POLL* values from <poll.h> of the cross toolchain
-// (POLLRDHUP does not exist there).
+// itself and calls poll(2) on it each round.
+//
+// The watched set lives in user space, so a poll(2) call blocked on a
+// snapshot taken before a change can never observe that change: the
+// scheduler also refuses to start a second poller while one is blocked
+// (lastpoll gate), and netpollBreak is normally only sent for timer
+// deadlines. Every mutation of the set therefore wakes the blocked
+// poller (netpollopen, netpollclose, netpollarm), mirroring
+// netpoll_aix.go's netpollwakeup. Without this, a goroutine parking on a
+// descriptor registered or armed while the poller was already blocked is
+// never reported ready and sleeps until an unrelated event breaks the
+// poll.
+//
+// Entries are armed per mode (netpollarm, as on AIX/Solaris) instead of
+// always polling POLLIN|POLLOUT: Hurd pipes are served by pflocal, and a
+// pipe's read end reports write-readiness, so an unconditional both-mode
+// mask makes every poll round return immediately and the poller spin,
+// starving a single-vCPU guest.
+//
+// The blocking poll and the non-blocking polls use separate descriptor
+// arrays. The scheduler lets only one M block in netpoll at a time (the
+// lastpoll gate), so the blocking poll needs no lock, and it must not take
+// one: a lock held across the blocking poll(2) would stall every other
+// netpoll caller for the whole wait. The stop-the-world restart calls
+// netpoll(0), so with a shared lock a garbage collection cycle would freeze
+// the program until the blocked poll's timeout expired, which is the time
+// until the next timer (minutes, for a test binary with a long alarm).
+//
+// POLL* values from <poll.h> of the cross toolchain (POLLRDHUP does not
+// exist there).
 
 //go:build hurd
 
@@ -34,27 +60,37 @@ const netpollSpinMax = 20 * 1e6 // ns
 const netpollSpinCheck = 50 * 1e3 // ns
 
 type netpollWatch struct {
-	pd   *pollDesc
-	fd   uintptr
-	seq  uintptr // pd.fdseq at registration, staleness tag
-	next *netpollWatch
+	pd    *pollDesc
+	fd    uintptr
+	seq   uintptr // pd.fdseq at registration, staleness tag
+	armed int16   // event mask polled for this entry, under netpollLock
+	next  *netpollWatch
 }
 
 var (
 	netpollWatches  *netpollWatch // protected by netpollLock
 	netpollLock     mutex
-	netpollPollLock mutex         // serializes use of the shared poll buffers
-	netpollSelfPipe [2]int32      // [0] read end polled by netpoll, [1] written by netpollbreak
+	netpollPollLock mutex    // serializes the non-blocking polls' use of netpollFds
+	netpollSelfPipe [2]int32 // [0] read end polled by netpoll, [1] written by netpollbreak
 	netpollWakeSig  atomic.Uint32
 
 	// Filled in by netpollinitPipe, which runs on the system stack.
 	netpollPipeR, netpollPipeW, netpollPipeErrno int32
 
 	// The system stack cannot grow, so the watch arrays must not be part of
-	// netpoll's stack frame. netpollPollLock allows one poller to use them
-	// at a time.
-	netpollFds [netpollMaxWatch + 1]pollfd
-	netpollPds [netpollMaxWatch]taggedWatch
+	// netpoll's stack frame.
+	//
+	// The non-blocking polls share netpollFds and netpollPds under
+	// netpollPollLock. The blocking poll uses a separate pair of arrays and
+	// takes no lock: the scheduler's lastpoll gate lets only one M block in
+	// netpoll at a time, and a lock held across the blocking poll(2) would
+	// stall every other netpoll caller for the whole wait. The stop-the-world
+	// restart calls netpoll(0), so such a stall would freeze the program
+	// until the blocked poll's timeout expired.
+	netpollFds      [netpollMaxWatch + 1]pollfd
+	netpollPds      [netpollMaxWatch]taggedWatch
+	netpollBlockFds [netpollMaxWatch + 1]pollfd
+	netpollBlockPds [netpollMaxWatch]taggedWatch
 )
 
 // netpollinit creates the self-pipe that the runtime uses to wake up the
@@ -96,6 +132,9 @@ func netpollopen(fd uintptr, pd *pollDesc) uintptr {
 	w.next = netpollWatches
 	netpollWatches = w
 	unlock(&netpollLock)
+	// A poller blocked in poll(2) is polling a snapshot without this
+	// entry; wake it so the next round rebuilds the set.
+	netpollBreak()
 	return 0
 }
 
@@ -113,11 +152,30 @@ func netpollclose(fd uintptr) uintptr {
 		}
 	}
 	unlock(&netpollLock)
+	// Drop the closed descriptor from a blocked poller's snapshot
+	// promptly; otherwise its stale entry reports POLLNVAL every round.
+	netpollBreak()
 	return 0
 }
 
+// netpollarm arms pd for mode ('r' or 'w'). The poller reports readiness
+// only for armed modes, and a blocked poller must be woken so the next
+// round picks the new mask up.
 func netpollarm(pd *pollDesc, mode int) {
-	throw("runtime: unused")
+	lock(&netpollLock)
+	for w := netpollWatches; w != nil; w = w.next {
+		if w.pd == pd {
+			switch mode {
+			case 'r':
+				w.armed |= _POLLIN
+			case 'w':
+				w.armed |= _POLLOUT
+			}
+			break
+		}
+	}
+	unlock(&netpollLock)
+	netpollBreak()
 }
 
 // netpollBreak interrupts a poll(2) in netpoll.
@@ -169,30 +227,41 @@ func netpoll(delay int64) (gList, int32) {
 		// 1e9 ms == ~11.5 days.
 		waitms = 1e9
 	}
-	lock(&netpollPollLock)
-	toRun, delta := netpollPoll(waitms, delay)
-	unlock(&netpollPollLock)
+	if delay == 0 {
+		// A non-blocking poll must not wait for the blocking poller: the
+		// stop-the-world restart calls netpoll(0) while another M may be
+		// blocked in poll(2) until the next timer is due, which would stall
+		// the whole program for the length of that wait.
+		lock(&netpollPollLock)
+		toRun, delta := netpollPoll(netpollFds[:], netpollPds[:], waitms, delay)
+		unlock(&netpollPollLock)
+		return toRun, delta
+	}
+	// The scheduler's lastpoll gate lets only one M block in netpoll at a
+	// time, so the blocking poll needs no lock, and must not take one: the
+	// lock would be held for the whole poll.
+	toRun, delta := netpollPoll(netpollBlockFds[:], netpollBlockPds[:], waitms, delay)
 	return toRun, delta
 }
 
-func netpollPoll(waitms int32, delay int64) (gList, int32) {
+func netpollPoll(fds []pollfd, pds []taggedWatch, waitms int32, delay int64) (gList, int32) {
 	var toRun gList
 	delta := int32(0)
 retry:
 	lock(&netpollLock)
 	n := 0
-	netpollFds[0].fd = int32(netpollSelfPipe[0])
-	netpollFds[0].events = _POLLIN
+	fds[0].fd = int32(netpollSelfPipe[0])
+	fds[0].events = _POLLIN
 	n = 1
 	for w := netpollWatches; w != nil && n <= netpollMaxWatch; w = w.next {
-		netpollFds[n].fd = int32(w.fd)
-		netpollFds[n].events = _POLLIN | _POLLOUT
-		netpollPds[n-1].pd = w.pd
-		netpollPds[n-1].seq = w.seq
+		fds[n].fd = int32(w.fd)
+		fds[n].events = w.armed
+		pds[n-1].pd = w.pd
+		pds[n-1].seq = w.seq
 		n++
 	}
 	unlock(&netpollLock)
-	r := netpollWait(&netpollFds[0], uintptr(n), waitms, delay)
+	r := netpollWait(&fds[0], uintptr(n), waitms, delay)
 	if r < 0 {
 		if r == -_EINTR {
 			// If a timed sleep was interrupted, just return to
@@ -205,7 +274,7 @@ retry:
 		println("runtime: poll failed with", -r)
 		throw("runtime: netpoll failed")
 	}
-	if netpollFds[0].revents&_POLLIN != 0 {
+	if fds[0].revents&_POLLIN != 0 {
 		// netpollBreak woke us; drain the self-pipe. Only read when
 		// blocking, as in the epoll implementation.
 		if delay != 0 {
@@ -215,11 +284,11 @@ retry:
 		}
 	}
 	for i := 1; i < n; i++ {
-		revents := netpollFds[i].revents
+		revents := fds[i].revents
 		if revents == 0 {
 			continue
 		}
-		tw := netpollPds[i-1]
+		tw := pds[i-1]
 		var mode int32
 		if revents&(_POLLIN|_POLLHUP|_POLLERR|_POLLNVAL) != 0 {
 			mode += 'r'
