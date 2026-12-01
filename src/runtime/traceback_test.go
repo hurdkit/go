@@ -939,6 +939,14 @@ func TestSetCgoTracebackNoCgo(t *testing.T) {
 	if asan.Enabled || msan.Enabled || race.Enabled {
 		t.Skip("skipped test: sanitizer builds use cgo")
 	}
+	if runtime.GOOS == "hurd" {
+		// The test expects SetCgoTraceback to be a no-op in a binary
+		// without cgo source, but on Hurd every binary links the cgo
+		// runtime because the syscall package's libc helpers need it, so
+		// the registered callbacks are live and the bogus-frame lookup
+		// below reaches the symbolizer.
+		t.Skip("skipped test: on hurd every binary links the cgo runtime")
+	}
 
 	output := runTestProg(t, "testprog", "SetCgoTracebackNoCgo")
 	want := "OK\n"

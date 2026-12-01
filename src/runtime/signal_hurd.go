@@ -1,3 +1,7 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
 // Signal table for GNU/Hurd x86-64. The semantic flags per signal family
 // follow runtime/signal_freebsd.go; the numbers are Hurd's
 // (defs_hurd_amd64.go, from the cross toolchain's <signal.h>): they differ

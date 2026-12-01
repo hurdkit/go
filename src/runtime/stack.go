@@ -74,11 +74,15 @@ const (
 	// and iOS because they do not use a separate stack.
 	//
 	// Hurd also uses this slack for the runtime's own direct libc
-	// wrappers (see runtime/sys_hurd_amd64.s); those wrappers keep local
-	// use small. The syscall package's Hurd helpers run on the M's g0
-	// stack instead, so libc's larger Hurd RPC frames do not consume
-	// this reserved goroutine-stack space.
-	stackSystem = goos.IsWindows*4096 + goos.IsPlan9*512 + goos.IsIos*goarch.IsArm64*1024 + goos.IsHurd*4096
+	// wrappers (see runtime/sys_hurd_amd64.s). Hurd implements every
+	// POSIX call as a Mach RPC, and the client-side RPC stubs can use
+	// several KiB of stack below the Go frame. Those calls run on the
+	// current goroutine stack, so the reservation must cover the
+	// deepest RPC path; too little slack lets a blocked RPC write
+	// below the stack guard and corrupt the neighboring stack.
+	// The syscall package's larger Hurd helpers run on the M's g0
+	// stack instead.
+	stackSystem = goos.IsWindows*4096 + goos.IsPlan9*512 + goos.IsIos*goarch.IsArm64*1024 + goos.IsHurd*8192
 
 	// The minimum size of stack used by Go code
 	stackMin = 2048

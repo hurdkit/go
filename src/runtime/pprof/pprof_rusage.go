@@ -23,6 +23,10 @@ func addMaxRSS(w io.Writer) {
 		rssToBytes = 1
 	case "illumos", "solaris":
 		rssToBytes = uintptr(syscall.Getpagesize())
+	case "hurd":
+		// Hurd's getrusage leaves ru_maxrss at zero, so there is no
+		// maximum resident set size worth reporting.
+		return
 	default:
 		panic("unsupported OS")
 	}

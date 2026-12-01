@@ -1,3 +1,7 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
 // Assembly wrappers from the Go runtime to the Hurd libc (glibc on
 // GNU/Hurd). The Hurd has no raw user-space syscall interface for the
 // services the runtime needs; POSIX is provided by libc, so each wrapper is
@@ -124,11 +128,17 @@ badg:
 	INT	$3
 
 // void runtime·exit(int32 code)
+//
+// _exit, not exit: glibc exit() runs C atexit/destructor handlers, which can
+// call back into Go (cgo destructors) after the runtime has stopped running
+// and crashes there (wild PC inside the g0 struct). Every upstream port
+// exits via a raw syscall that skips the handlers; _exit is the POSIX
+// equivalent on Hurd.
 TEXT runtime·exit(SB), NOSPLIT, $0-4
 	MOVL	code+0(FP), DI
 	MOVQ	SP, BX
 	ANDQ	$-16, SP
-	CALL	exit(SB)
+	CALL	_exit(SB)
 	MOVQ	BX, SP
 	RET
 
@@ -262,11 +272,13 @@ pipe2_err:
 
 // void runtime·usleep(uint32 usec)
 TEXT runtime·usleep(SB), NOSPLIT, $16-4
-	MOVL	usec+0(FP), AX
-	MOVL	$0, 0(SP)			// tv_sec
-	MOVQ	$1000, CX
-	IMULQ	CX, AX				// usec -> nsec
-	MOVQ	AX, 8(SP)			// tv_nsec
+	MOVL	usec+0(FP), AX		// zero-extended into RAX
+	MOVQ	$1000000, CX
+	XORL	DX, DX
+	DIVQ	CX			// AX = usec/1e6 sec, DX = usec%1e6
+	MOVQ	AX, 0(SP)		// tv_sec
+	IMULQ	$1000, DX		// remaining usec -> nsec, always < 1e9
+	MOVQ	DX, 8(SP)		// tv_nsec
 	LEAQ	0(SP), DI
 	MOVQ	$0, SI
 	MOVQ	SP, BX
@@ -330,6 +342,39 @@ TEXT runtime·getpid(SB), NOSPLIT, $0-4
 	MOVQ	SP, BX
 	ANDQ	$-16, SP
 	CALL	getpid(SB)
+	MOVQ	BX, SP
+	MOVL	AX, ret+0(FP)
+	RET
+
+// uid_t runtime·getuid(), geteuid(), getgid(), getegid()
+TEXT runtime·getuid(SB), NOSPLIT, $0-4
+	MOVQ	SP, BX
+	ANDQ	$-16, SP
+	CALL	getuid(SB)
+	MOVQ	BX, SP
+	MOVL	AX, ret+0(FP)
+	RET
+
+TEXT runtime·geteuid(SB), NOSPLIT, $0-4
+	MOVQ	SP, BX
+	ANDQ	$-16, SP
+	CALL	geteuid(SB)
+	MOVQ	BX, SP
+	MOVL	AX, ret+0(FP)
+	RET
+
+TEXT runtime·getgid(SB), NOSPLIT, $0-4
+	MOVQ	SP, BX
+	ANDQ	$-16, SP
+	CALL	getgid(SB)
+	MOVQ	BX, SP
+	MOVL	AX, ret+0(FP)
+	RET
+
+TEXT runtime·getegid(SB), NOSPLIT, $0-4
+	MOVQ	SP, BX
+	ANDQ	$-16, SP
+	CALL	getegid(SB)
 	MOVQ	BX, SP
 	MOVL	AX, ret+0(FP)
 	RET
@@ -435,7 +480,8 @@ mmap_err:
 	CALL	__errno_location(SB)
 	MOVQ	BX, SP
 	MOVL	(AX), AX
-	NEGQ	AX				// err = -errno, as on other ports
+	// The runtime reports the mmap error as a positive errno, like the other
+	// ports; mem_hurd.go compares it against _ENOMEM.
 	MOVQ	$0, p+32(FP)
 	MOVQ	AX, err+40(FP)
 	RET
@@ -462,16 +508,14 @@ TEXT runtime·getrandom(SB), NOSPLIT, $0-20
 	MOVL	AX, ret+16(FP)
 	RET
 
-// int32 runtime·sched_getaffinity(int32 pid, uintptr size, byte* mask)
-TEXT runtime·sched_getaffinity(SB), NOSPLIT, $0-28
-	MOVL	pid+0(FP), DI
-	MOVQ	size+8(FP), SI
-	MOVQ	mask+16(FP), DX
+// int64 runtime·sysconf(int32 name)
+TEXT runtime·sysconf(SB), NOSPLIT, $0-16
+	MOVL	name+0(FP), DI
 	MOVQ	SP, BX
 	ANDQ	$-16, SP
-	CALL	sched_getaffinity(SB)
+	CALL	sysconf(SB)
 	MOVQ	BX, SP
-	MOVL	AX, ret+24(FP)
+	MOVQ	AX, ret+8(FP)
 	RET
 
 // int32 runtime·osyield(): sched_yield()
@@ -537,24 +581,19 @@ TEXT runtime·pthread_mutex_init(SB), NOSPLIT, $0-20
 	MOVL	AX, ret+16(FP)
 	RET
 
-// int32 runtime·pthread_mutex_lock(byte* m)
-TEXT runtime·pthread_mutex_lock(SB), NOSPLIT, $0-12
-	MOVQ	m+0(FP), DI
-	MOVQ	SP, BX
-	ANDQ	$-16, SP
+// Trampolines for the libcCall-based wrappers in os_hurd.go: DI points at
+// the //go:cgo_unsafe_args block of the Go wrapper (see sys_libc.go).
+
+// void runtime·pthread_mutex_lock_trampoline()
+TEXT runtime·pthread_mutex_lock_trampoline(SB), NOSPLIT, $0-0
+	MOVQ	0(DI), DI
 	CALL	pthread_mutex_lock(SB)
-	MOVQ	BX, SP
-	MOVL	AX, ret+8(FP)
 	RET
 
-// int32 runtime·pthread_mutex_unlock(byte* m)
-TEXT runtime·pthread_mutex_unlock(SB), NOSPLIT, $0-12
-	MOVQ	m+0(FP), DI
-	MOVQ	SP, BX
-	ANDQ	$-16, SP
+// void runtime·pthread_mutex_unlock_trampoline()
+TEXT runtime·pthread_mutex_unlock_trampoline(SB), NOSPLIT, $0-0
+	MOVQ	0(DI), DI
 	CALL	pthread_mutex_unlock(SB)
-	MOVQ	BX, SP
-	MOVL	AX, ret+8(FP)
 	RET
 
 // int32 runtime·pthread_cond_init(byte* c, void* attr)
@@ -568,37 +607,25 @@ TEXT runtime·pthread_cond_init(SB), NOSPLIT, $0-20
 	MOVL	AX, ret+16(FP)
 	RET
 
-// int32 runtime·pthread_cond_wait(byte* c, byte* m)
-TEXT runtime·pthread_cond_wait(SB), NOSPLIT, $0-20
-	MOVQ	c+0(FP), DI
-	MOVQ	m+8(FP), SI
-	MOVQ	SP, BX
-	ANDQ	$-16, SP
+// void runtime·pthread_cond_wait_trampoline()
+TEXT runtime·pthread_cond_wait_trampoline(SB), NOSPLIT, $0-0
+	MOVQ	8(DI), SI	// arg 2 mutex
+	MOVQ	0(DI), DI	// arg 1 cond
 	CALL	pthread_cond_wait(SB)
-	MOVQ	BX, SP
-	MOVL	AX, ret+16(FP)
 	RET
 
-// int32 runtime·pthread_cond_timedwait(byte* c, byte* m, timespec* ts)
-TEXT runtime·pthread_cond_timedwait(SB), NOSPLIT, $0-28
-	MOVQ	c+0(FP), DI
-	MOVQ	m+8(FP), SI
-	MOVQ	ts+16(FP), DX
-	MOVQ	SP, BX
-	ANDQ	$-16, SP
+// void runtime·pthread_cond_timedwait_trampoline()
+TEXT runtime·pthread_cond_timedwait_trampoline(SB), NOSPLIT, $0-0
+	MOVQ	8(DI), SI	// arg 2 mutex
+	MOVQ	16(DI), DX	// arg 3 deadline
+	MOVQ	0(DI), DI	// arg 1 cond
 	CALL	pthread_cond_timedwait(SB)
-	MOVQ	BX, SP
-	MOVL	AX, ret+24(FP)
 	RET
 
-// int32 runtime·pthread_cond_signal(byte* c)
-TEXT runtime·pthread_cond_signal(SB), NOSPLIT, $0-12
-	MOVQ	c+0(FP), DI
-	MOVQ	SP, BX
-	ANDQ	$-16, SP
+// void runtime·pthread_cond_signal_trampoline()
+TEXT runtime·pthread_cond_signal_trampoline(SB), NOSPLIT, $0-0
+	MOVQ	0(DI), DI
 	CALL	pthread_cond_signal(SB)
-	MOVQ	BX, SP
-	MOVL	AX, ret+8(FP)
 	RET
 
 // int32 runtime·pthread_attr_init(byte* attr)

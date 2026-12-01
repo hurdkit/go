@@ -233,6 +233,7 @@ func scriptEnv(srv *vcstest.Server, srvCertFile string) ([]string, error) {
 		"GOCACHE=" + testGOCACHE,
 		"GOCOVERDIR=" + os.Getenv("GOCOVERDIR"),
 		"GODEBUG=" + os.Getenv("GODEBUG"),
+		"GOMAXPROCS=" + os.Getenv("GOMAXPROCS"),
 		"GOEXE=" + cfg.ExeSuffix,
 		"GOEXPERIMENT=" + os.Getenv("GOEXPERIMENT"),
 		"GOOS=" + runtime.GOOS,
@@ -292,6 +293,7 @@ var extraEnvKeys = []string{
 	"LD_LIBRARY_PATH",    // must be preserved on Unix systems to find shared libraries
 	"LIBRARY_PATH",       // allow override of non-standard static library paths
 	"C_INCLUDE_PATH",     // allow override non-standard include paths
+	"COMPILER_PATH",      // allow override of the compiler's program search path
 	"CC",                 // don't lose user settings when invoking cgo
 	"GO_TESTING_GOTOOLS", // for gccgo testing
 	"GCCGO",              // for gccgo testing

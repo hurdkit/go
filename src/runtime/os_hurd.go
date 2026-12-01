@@ -1,3 +1,7 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
 // GNU/Hurd runtime support for x86-64.
 //
 // The Hurd exposes no raw syscall interface to user space: POSIX is
@@ -57,20 +61,67 @@ func pthread_mutex_init(m *byte, attr unsafe.Pointer) int32
 //go:noescape
 func pthread_cond_init(c *byte, attr unsafe.Pointer) int32
 
-//go:noescape
-func pthread_mutex_lock(m *byte) int32
+// The park and wakeup paths (semasleep, semawakeup) route their libc calls
+// through libcCall: it records m.libcallpc/sp/g around the C call, which
+// tracebacktrap needs to produce a traceback of a thread parked inside libc
+// (the signal context alone points into glibc's mach_msg/pthread code, which
+// has no Go pclntab and an untraceable frame-pointer chain). Without this,
+// GOTRACEBACK=crash dumps of parked threads lose all system-stack frames
+// (TestPanicSystemstack). The remaining pthread calls only run at thread
+// setup time and never park.
 
-//go:noescape
-func pthread_mutex_unlock(m *byte) int32
+//go:nosplit
+//go:cgo_unsafe_args
+func pthread_mutex_lock(m *byte) int32 {
+	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(pthread_mutex_lock_trampoline)), unsafe.Pointer(&m))
+	KeepAlive(m)
+	return ret
+}
 
-//go:noescape
-func pthread_cond_signal(c *byte) int32
+func pthread_mutex_lock_trampoline()
 
-//go:noescape
-func pthread_cond_wait(c *byte, m *byte) int32
+//go:nosplit
+//go:cgo_unsafe_args
+func pthread_mutex_unlock(m *byte) int32 {
+	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(pthread_mutex_unlock_trampoline)), unsafe.Pointer(&m))
+	KeepAlive(m)
+	return ret
+}
 
-//go:noescape
-func pthread_cond_timedwait(c *byte, m *byte, ts *timespec) int32
+func pthread_mutex_unlock_trampoline()
+
+//go:nosplit
+//go:cgo_unsafe_args
+func pthread_cond_signal(c *byte) int32 {
+	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(pthread_cond_signal_trampoline)), unsafe.Pointer(&c))
+	KeepAlive(c)
+	return ret
+}
+
+func pthread_cond_signal_trampoline()
+
+//go:nosplit
+//go:cgo_unsafe_args
+func pthread_cond_wait(c *byte, m *byte) int32 {
+	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(pthread_cond_wait_trampoline)), unsafe.Pointer(&c))
+	KeepAlive(c)
+	KeepAlive(m)
+	return ret
+}
+
+func pthread_cond_wait_trampoline()
+
+//go:nosplit
+//go:cgo_unsafe_args
+func pthread_cond_timedwait(c *byte, m *byte, ts *timespec) int32 {
+	ret := libcCall(unsafe.Pointer(abi.FuncPCABI0(pthread_cond_timedwait_trampoline)), unsafe.Pointer(&c))
+	KeepAlive(c)
+	KeepAlive(m)
+	KeepAlive(ts)
+	return ret
+}
+
+func pthread_cond_timedwait_trampoline()
 
 //go:noescape
 func pthread_attr_init(attr *byte) int32
@@ -127,10 +178,10 @@ func pipe2(flags int32) (r, w, errno int32)
 func getrandom(buf *byte, n uint32, flags uint32) int32
 
 //go:noescape
-func sched_getaffinity(pid int32, size uintptr, mask *byte) int32
+func sched_yield() int32
 
 //go:noescape
-func sched_yield() int32
+func sysconf(name int32) int64
 
 //go:noescape
 func getpagesize() int32
@@ -143,6 +194,18 @@ func walltime() (sec int64, nsec int32) {
 
 //go:noescape
 func getpid() int32
+
+//go:noescape
+func getuid() int32
+
+//go:noescape
+func geteuid() int32
+
+//go:noescape
+func getgid() int32
+
+//go:noescape
+func getegid() int32
 
 //go:noescape
 func kill(pid int32, sig int32) int32
@@ -407,24 +470,14 @@ func osinit() {
 
 //go:systemstack
 func getCPUCount() int32 {
-	// sched_getaffinity over the full cpu_set_t (128 bytes, 1024 CPUs),
-	// as on Linux (os_linux.go).
-	const cpuSetSize = 128 // sizeof(cpu_set_t), <sched.h> of the cross toolchain
-	var mask [cpuSetSize]byte
-	if sched_getaffinity(0, cpuSetSize, &mask[0]) != 0 {
-		return 1
+	// glibc-hurd does not implement sched_getaffinity, so ask
+	// sysconf(_SC_NPROCESSORS_ONLN) instead; it reads the kernel's host
+	// information and reports the configured CPUs.
+	const _SC_NPROCESSORS_ONLN = 84 // <bits/confname.h>, glibc
+	if n := sysconf(_SC_NPROCESSORS_ONLN); n > 0 {
+		return int32(n)
 	}
-	n := int32(0)
-	for _, v := range mask {
-		for v != 0 {
-			n += int32(v & 1)
-			v >>= 1
-		}
-	}
-	if n == 0 {
-		return 1
-	}
-	return n
+	return 1
 }
 
 func getPageSize() uintptr {
@@ -457,7 +510,15 @@ func mpreinit(mp *m) {
 func minit() {
 	mp := getg().m
 	mp.procid = pthread_self()
-	initHurdStackBounds(mp)
+	// needm(signal=true) bounds g0 around the stack the handler is actually
+	// running on, which need not be the pthread stack: on Hurd a handler can
+	// run on an M's gsignal stack while pthread_getattr_np reports the pthread
+	// stack. Replacing the bounds there then leaves sp ~16 MiB outside g0 and
+	// the next nosplit prologue throws "morestack on g0" (rtp4.log crash,
+	// 2026-11-29), so only refine the bounds on real thread start.
+	if !mp.isExtraInSig {
+		initHurdStackBounds(mp)
+	}
 	minitSignals()
 	initHurdSignalStackFlags()
 	checkHurdSignalStack(mp)

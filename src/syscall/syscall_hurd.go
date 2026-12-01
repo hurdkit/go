@@ -21,7 +21,7 @@ package syscall
 // stuff/GOHURD.md); Mach access belongs to the C/MIG collector shim.
 
 import (
-	"strconv"
+	"internal/strconv"
 	"sync"
 	"unsafe"
 )
@@ -192,6 +192,7 @@ func libcLstat(path, st uintptr) int64
 func libcFstatat(fd, path, st, flags uintptr) int64
 func libcRename(oldpath, newpath uintptr) int64
 func libcMkdir(path, mode uintptr) int64
+func libcMkfifo(path, mode uintptr) int64
 func libcRmdir(path uintptr) int64
 func libcUnlink(path uintptr) int64
 func libcLink(oldpath, newpath uintptr) int64
@@ -266,6 +267,7 @@ func libcRecvfrom(fd, buf, n, flags, from, len uintptr) int64
 func libcShutdown(fd, how uintptr) int64
 func libcExecve(path, argv, envp uintptr) int64
 func libcForkExec(request uintptr) int64
+func libcForkExecCred(request uintptr) int64
 
 // SetLen sets the length of the iovec, matching the cmsg conventions
 // of the other Unix ports.
@@ -338,13 +340,30 @@ func Close(fd int) (err error) {
 	return nil
 }
 
+// hurdErrno boxes an errno as an error. The retryable errnos are returned
+// as their package constants so that the compiler can use a static
+// interface value: Hurd's asynchronous TCP delivery makes EAGAIN common
+// on the hot read/write path, and boxing a dynamic errno would allocate on
+// every retry.
+func hurdErrno(e Errno) error {
+	switch e {
+	case EAGAIN:
+		return EAGAIN
+	case EINTR:
+		return EINTR
+	case EINPROGRESS:
+		return EINPROGRESS
+	}
+	return e
+}
+
 func read(fd int, p []byte) (n int, err error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
 	r := libcRead(uintptr(fd), uintptr(unsafe.Pointer(&p[0])), uintptr(len(p)))
 	if r < 0 {
-		return int(r), Errno(-r)
+		return int(r), hurdErrno(Errno(-r))
 	}
 	return int(r), nil
 }
@@ -355,7 +374,7 @@ func write(fd int, p []byte) (n int, err error) {
 	}
 	r := libcWrite(uintptr(fd), uintptr(unsafe.Pointer(&p[0])), uintptr(len(p)))
 	if r < 0 {
-		return int(r), Errno(-r)
+		return int(r), hurdErrno(Errno(-r))
 	}
 	return int(r), nil
 }
@@ -584,6 +603,18 @@ func Mkdir(path string, mode uint32) (err error) {
 		return err
 	}
 	if r := libcMkdir(uintptr(unsafe.Pointer(p)), uintptr(mode)); r < 0 {
+		return Errno(-r)
+	}
+	return nil
+}
+
+// Mkfifo creates a FIFO (a named pipe) at path.
+func Mkfifo(path string, mode uint32) (err error) {
+	p, err := BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	if r := libcMkfifo(uintptr(unsafe.Pointer(p)), uintptr(mode)); r < 0 {
 		return Errno(-r)
 	}
 	return nil

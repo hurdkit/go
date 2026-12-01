@@ -31,6 +31,10 @@ func testableNetwork(network string) bool {
 		switch runtime.GOOS {
 		case "windows":
 			return false
+		case "hurd":
+			// Hurd's unixgram sockets do not report the sender's
+			// address, so a server cannot reply to its client.
+			return false
 		default:
 			return supportsUnixSocket()
 		}

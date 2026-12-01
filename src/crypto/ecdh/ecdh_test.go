@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -476,7 +477,15 @@ func TestLinker(t *testing.T) {
 	// P256, but none for the other curves.
 	var consistent bool
 	nm := run(testenv.GoToolPath(t), "tool", "nm", "hello.exe")
-	for _, match := range regexp.MustCompile(`(?m)T (crypto/.*)$`).FindAllStringSubmatch(nm, -1) {
+	// Hurd binaries are always externally linked (cgo provides the libc
+	// link), and the external linker records Go text symbols as local, so
+	// nm reports them as 't' instead of 'T'. The curve presence check only
+	// cares about the symbol name.
+	symRe := `(?m)T (crypto/.*)$`
+	if runtime.GOOS == "hurd" {
+		symRe = `(?m)[tT] (crypto/.*)$`
+	}
+	for _, match := range regexp.MustCompile(symRe).FindAllStringSubmatch(nm, -1) {
 		symbol := strings.ToLower(match[1])
 		if strings.Contains(symbol, "p256") {
 			consistent = true

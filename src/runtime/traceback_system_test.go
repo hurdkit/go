@@ -167,6 +167,16 @@ redacted.go:0: runtime.goexit
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			// formatStack reads this file's source to render frames, so
+			// the test can only run on a machine that still has the
+			// build-time source tree; a cross-built binary executed
+			// elsewhere would panic here and take the whole test binary
+			// down (testing re-panics after recovering).
+			if _, src, _, ok := runtime.Caller(0); ok {
+				if _, err := os.Stat(src); err != nil {
+					t.Skipf("test source %s is not available on this machine: %v", src, err)
+				}
+			}
 			// Fork+exec the crashing process.
 			exe, err := os.Executable()
 			if err != nil {

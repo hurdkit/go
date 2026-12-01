@@ -840,6 +840,17 @@ func TestSegv(t *testing.T) {
 			if strings.HasSuffix(test, "InCgo") && runtime.GOOS == "freebsd" && race.Enabled {
 				t.Skipf("race + cgo freebsd not supported. See https://go.dev/issue/73788.")
 			}
+			if runtime.GOOS == "hurd" {
+				// glibc-hurd posts process-directed signals to the process
+				// signal thread, which hands them to an arbitrary thread
+				// (the newest registered global receiver, usually an idle
+				// M). The resulting dump contains a "runtime: g 0 ...
+				// unknown pc" section for a PC inside static glibc, which
+				// the cleanliness assertion below rejects. The death and
+				// the SIGSEGV report themselves are correct; the dump just
+				// cannot be the clean Go-only trace this test requires.
+				t.Skip("glibc-hurd delivers process-directed SIGSEGV to an arbitrary thread")
+			}
 
 			t.Parallel()
 			prog := "testprog"

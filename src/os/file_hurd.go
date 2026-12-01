@@ -7,7 +7,6 @@
 package os
 
 import (
-	"strings"
 	"syscall"
 )
 
@@ -18,21 +17,30 @@ func hurdHasTrailingSlash(path string) bool {
 }
 
 func hurdTrimTrailingSlashes(path string) string {
-	trimmed := strings.TrimRight(path, "/")
-	if trimmed == "" && path != "" {
+	end := len(path)
+	for end > 0 && path[end-1] == '/' {
+		end--
+	}
+	if end == 0 && path != "" {
 		return "/"
 	}
-	return trimmed
+	return path[:end]
 }
 
 // hurdResolveSymlinkTarget resolves target relative to the directory which
 // contains path. The parent is deliberately not cleaned: resolving "link/.."
 // must apply ".." to the link target's directory, not to the link's parent.
 func hurdResolveSymlinkTarget(path, target string) string {
-	if strings.HasPrefix(target, "/") {
+	if len(target) > 0 && target[0] == '/' {
 		return target
 	}
-	slash := strings.LastIndexByte(path, '/')
+	slash := -1
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i] == '/' {
+			slash = i
+			break
+		}
+	}
 	if slash < 0 {
 		return target
 	}

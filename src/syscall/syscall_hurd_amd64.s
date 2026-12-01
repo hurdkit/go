@@ -1,3 +1,7 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
 // GNU/Hurd runtime libc-call trampolines for the syscall package.
 //
 // Each TEXT block hands its uintptr-sized arguments to runtime·hurdCall6,
@@ -332,6 +336,21 @@ TEXT ·libcRename(SB), NOSPLIT, $0-24
 TEXT ·libcMkdir(SB), NOSPLIT, $0-24
 	CALL	runtime·entersyscall<ABIInternal>(SB)
 	MOVQ	$go_hurd_mkdir(SB), AX
+	MOVQ	path+0(FP), BX
+	MOVQ	mode+8(FP), CX
+	XORL	DI, DI
+	XORL	SI, SI
+	XORL	R8, R8
+	XORL	R9, R9
+	CALL	runtime·hurdCall6<ABIInternal>(SB)
+	MOVQ	AX, ret+16(FP)
+	CALL	runtime·exitsyscall<ABIInternal>(SB)
+	RET
+
+// func libcMkfifo(path uintptr, mode uintptr) int64
+TEXT ·libcMkfifo(SB), NOSPLIT, $0-24
+	CALL	runtime·entersyscall<ABIInternal>(SB)
+	MOVQ	$go_hurd_mkfifo(SB), AX
 	MOVQ	path+0(FP), BX
 	MOVQ	mode+8(FP), CX
 	XORL	DI, DI
@@ -1427,6 +1446,23 @@ TEXT ·libcExecve(SB), NOSPLIT, $0-32
 TEXT ·libcForkExec(SB), NOSPLIT, $0-16
 	CALL	runtime·entersyscall<ABIInternal>(SB)
 	MOVQ	$go_hurd_fork_exec(SB), AX
+	MOVQ	request+0(FP), BX
+	XORL	CX, CX
+	XORL	DI, DI
+	XORL	SI, SI
+	XORL	R8, R8
+	XORL	R9, R9
+	CALL	runtime·hurdCall6<ABIInternal>(SB)
+	MOVQ	AX, ret+8(FP)
+	CALL	runtime·exitsyscall<ABIInternal>(SB)
+	RET
+
+// func libcForkExecCred(request uintptr) int64
+// The helper forks; the child side never returns through here, so the
+// exitsyscall below runs in the parent only.
+TEXT ·libcForkExecCred(SB), NOSPLIT, $0-16
+	CALL	runtime·entersyscall<ABIInternal>(SB)
+	MOVQ	$go_hurd_fork_exec_cred(SB), AX
 	MOVQ	request+0(FP), BX
 	XORL	CX, CX
 	XORL	DI, DI

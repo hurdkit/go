@@ -16,6 +16,12 @@ package syscall
 
 //go:cgo_ldflag "-static"
 //go:cgo_ldflag "-lc"
+// glibc-hurd's init-first.o predates .note.GNU-stack, so every link
+// defaults to an executable stack; the Hurd signal trampoline lives in
+// libc .text, not on the user stack, so the note can be overridden.
+// Verified in-guest: os/signal suite, SIGUSR1 Notify and SIGSEGV
+// recover all pass with the stack marked RW.
+//go:cgo_ldflag "-Wl,-z,noexecstack"
 //go:cgo_import_static accept
 var _hurd_imp_0 byte
 
@@ -343,6 +349,9 @@ var _hurd_imp_107 byte
 //go:cgo_import_static tcsetpgrp
 var _hurd_imp_108 byte
 
+//go:cgo_import_static mkfifoat
+var _hurd_imp_110 byte
+
 // The go_hurd_* helpers themselves live in the syso C object; the
 // trampolines in syscall_hurd_amd64.s reference them directly.
 //go:cgo_import_static go_hurd_accept
@@ -366,6 +375,7 @@ var _hurd_imp_108 byte
 //go:cgo_import_static go_hurd_fcntl
 //go:cgo_import_static go_hurd_fcntl_ptr
 //go:cgo_import_static go_hurd_flock
+//go:cgo_import_static go_hurd_fork_exec_cred
 //go:cgo_import_static go_hurd_fstat
 //go:cgo_import_static go_hurd_fstatat
 //go:cgo_import_static go_hurd_fsync
@@ -400,6 +410,7 @@ var _hurd_imp_108 byte
 //go:cgo_import_static go_hurd_lstat
 //go:cgo_import_static go_hurd_mkdir
 //go:cgo_import_static go_hurd_mkdirat
+//go:cgo_import_static go_hurd_mkfifo
 //go:cgo_import_static go_hurd_mmap
 //go:cgo_import_static go_hurd_munmap
 //go:cgo_import_static go_hurd_open

@@ -1,3 +1,7 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
 // netpoll for GNU/Hurd x86-64, built on poll(2) (GOHURD.md §4.2): Hurd
 // glibc has no epoll (verified: no epoll_create outside the Linux sysdeps
 // of the cross toolchain's glibc), so the runtime tracks the watched set

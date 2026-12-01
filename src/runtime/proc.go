@@ -630,7 +630,26 @@ func badmorestackg0() {
 //go:nosplit
 //go:nowritebarrierrec
 func badmorestackgsignal() {
-	writeErrStr("fatal: morestack on gsignal\n")
+	if !crashStackImplemented {
+		writeErrStr("fatal: morestack on gsignal\n")
+		return
+	}
+
+	// Mirror badmorestackg0: morestack populated g.sched with the
+	// overflowing frame's context before the gsignal check, so the
+	// crash stack can trace back to the offending call chain. Without
+	// this the fatal message prints with no traceback at all, which
+	// makes Hurd signal-path overflows (e.g. TestStopTheWorldDeadlock)
+	// effectively undebuggable.
+	g := getg()
+	switchToCrashStack(func() {
+		print("runtime: morestack on gsignal, stack [", hex(g.stack.lo), " ", hex(g.stack.hi), "], sp=", hex(g.sched.sp), ", called from\n")
+		g.m.traceback = 2 // include pc and sp in stack trace
+		traceback1(g.sched.pc, g.sched.sp, g.sched.lr, g, 0)
+		print("\n")
+
+		throw("morestack on gsignal")
+	})
 }
 
 //go:nosplit
@@ -2131,6 +2150,7 @@ found:
 //
 // The caller must hold worldsema. fn must not refer to any
 // part of the current goroutine's stack, since the GC may move it.
+var forEachPStallCycles atomic.Uint32
 func forEachP(reason waitReason, fn func(*p)) {
 	systemstack(func() {
 		gp := getg().m.curg
@@ -2232,6 +2252,55 @@ func forEachPInternal(fn func(*p)) {
 				break
 			}
 			preemptall()
+			// Hurd debug: a P here never reached its safe point even
+			// though preemptall fires every 100us. Dump the full P/M
+			// picture before giving up so the stuck thread's state is
+			// visible in the crash dump (goroutine dumps miss Ms that
+			// sit in C code on their g0 stacks).
+			if GOOS == "hurd" {
+				forEachPStallCycles.Add(1)
+				if forEachPStallCycles.Load() == 100000 {
+					print("forEachP: stalled, safePointWait=", sched.safePointWait, "\n")
+					for i, p2 := range allp {
+						if i >= int(gomaxprocs) {
+							break
+						}
+						print("forEachP: p", i, " status=", p2.status,
+							" runSafePointFn=", p2.runSafePointFn)
+						if mp2 := p2.m.ptr(); mp2 != nil {
+							print(" m.procid=", mp2.procid, " m.isextra=", mp2.isextra,
+								" m.isExtraInC=", mp2.isExtraInC, " m.isExtraInSig=", mp2.isExtraInSig)
+							if g2 := mp2.curg; g2 != nil {
+								print(" curg.status=", readgstatus(g2)&^_Gscan)
+							}
+							if g0 := mp2.g0; g0 != nil && g0.stack.lo != 0 {
+								// The M is stuck on g0 somewhere the goroutine
+								// dump cannot see; scan its stack for plausible
+								// text PCs so the live call chain can be
+								// symbolized offline. Stale frames pollute the
+								// scan, but the live chain is among the hits.
+								print("\nforEachP: g0 scan [", hex(g0.stack.lo), " ", hex(g0.stack.hi), "]:")
+								n := 0
+								for sp := g0.stack.lo; sp < g0.stack.hi && n < 64; sp += 8 {
+									v := *(*uintptr)(unsafe.Pointer(sp))
+									if v >= 0x400000 && v < 0x600000 {
+										print(" ", hex(v))
+										n++
+									}
+								}
+							}
+						} else {
+							print(" m=nil")
+						}
+						print("\n")
+					}
+					// Print-only diagnostic: a P that cannot reach its safe
+					// point for 10 cumulative seconds means a thread is wedged
+					// somewhere the goroutine dump cannot see. Dump the P/M
+					// picture and keep waiting rather than aborting, so a slow
+					// guest cannot turn the diagnostic into a failure.
+				}
+			}
 		}
 	}
 	if sched.safePointWait != 0 {
@@ -2462,6 +2531,14 @@ func needm(signal bool) {
 	// which means the extram list may be empty, that will cause a deadlock.
 	mp.isExtraInC = false
 
+	// Mark the signal path before minit, not after: port-specific minit
+	// hooks (hurd's initHurdStackBounds) must not replace the provisional
+	// stack bounds set above, because callbackUpdateSystemStack deliberately
+	// bounds g0 around the current stack when signal is true, and a signal
+	// handler may run on the alternate signal stack, which pthread_getattr_np
+	// cannot see.
+	mp.isExtraInSig = signal
+
 	// Initialize this thread to use the m.
 	asminit()
 	minit()
@@ -2496,7 +2573,6 @@ func needm(signal bool) {
 			traceRelease(trace)
 		}
 	}
-	mp.isExtraInSig = signal
 }
 
 // Acquire an extra m and bind it to the C thread when a pthread key has been created.

@@ -35,9 +35,11 @@ go list -deps ./...
 stderr -count=1 '^go: warning: "./..." matched no packages'
 
 # disabling cgo should drop useC
-env CGO_ENABLED=0
-go list -f '{{.ImportPath}}: {{.Match}}' all ... example.com/m/... ./... ./xyz...
-! stdout example.com/m/useC
+# Every hurd/amd64 link is external and needs cgo for it, so builds with
+# CGO_ENABLED=0 are not supported on hurd (see src/internal/platform/supported.go).
+[!GOOS:hurd] env CGO_ENABLED=0
+[!GOOS:hurd] go list -f '{{.ImportPath}}: {{.Match}}' all ... example.com/m/... ./... ./xyz...
+[!GOOS:hurd] ! stdout example.com/m/useC
 
 -- m/go.mod --
 module example.com/m

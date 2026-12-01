@@ -46,6 +46,14 @@ func unixSocket(ctx context.Context, net string, laddr, raddr sockaddr, mode str
 	if err != nil {
 		return nil, err
 	}
+	// Hurd's unix sockets do not report their bound path from
+	// getsockname, so the socket's local address comes back empty.
+	// Keep the address the caller asked us to bind.
+	if laddr != nil {
+		if ua, ok := fd.laddr.(*UnixAddr); ok && ua.Name == "" {
+			fd.laddr = &UnixAddr{Name: laddr.String(), Net: ua.Net}
+		}
+	}
 	return fd, nil
 }
 

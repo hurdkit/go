@@ -43,6 +43,15 @@ func newFileFD(f *os.File) (*netFD, error) {
 	fd := newFD(s, family, sotype, "")
 	laddr := fd.addrFunc()(lsa)
 	raddr := fd.addrFunc()(rsa)
+	if family == syscall.AF_UNIX {
+		// Hurd's unix sockets do not report their bound path, so the
+		// address comes back empty; recover it from the file name.
+		if ua, ok := laddr.(*UnixAddr); ok && ua.Name == "" {
+			if path := hurdUnixPathFromFileName(f.Name()); path != "" {
+				laddr = &UnixAddr{Name: path, Net: ua.Net}
+			}
+		}
+	}
 	fd.net = laddr.Network()
 	if err := fd.init(); err != nil {
 		fd.Close()

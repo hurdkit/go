@@ -13,7 +13,7 @@ import "syscall"
 // 0x100, AT_REMOVEDIR 0x200, AT_EACCESS 0x200, UTIME_OMIT -2).
 const (
 	AT_EACCESS          = 0x200
-	AT_FDCWD            = -0x100
+	AT_FDCWD            = -100
 	AT_REMOVEDIR        = 0x200
 	AT_SYMLINK_NOFOLLOW = 0x100
 	UTIME_OMIT          = -2

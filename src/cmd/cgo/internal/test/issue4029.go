@@ -2,10 +2,15 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build !windows && !static && !(darwin && internal)
+//go:build !windows && !static && !(darwin && internal) && !hurd
 
 // Excluded in darwin internal linking PIE (which is the default) mode,
 // as dynamic export is not supported.
+//
+// Excluded on hurd: the port links every binary statically (static cgo
+// is the only supported path, see the GOOS=hurd port notes), and a
+// static binary carries no dynamic symbol table, so dlsym cannot find
+// the exported callbacks this test re-enters through dlopen(NULL).
 
 package cgotest
 

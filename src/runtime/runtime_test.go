@@ -200,11 +200,32 @@ func TestSetPanicOnFault(t *testing.T) {
 
 	nfault := 0
 	for _, addr := range faultAddrs {
+		if skipFaultAddr(addr) {
+			continue
+		}
 		testSetPanicOnFault(t, uintptr(addr), &nfault)
 	}
 	if nfault == 0 {
 		t.Fatalf("none of the addresses faulted")
 	}
+}
+
+// skipFaultAddr reports whether addr must not be probed on this platform.
+//
+// On Hurd, Mach turns the general protection fault raised by an access to a
+// non-canonical amd64 address into EXC_BAD_INSTRUCTION, which the libc
+// delivers as SIGILL. The runtime cannot tell such a signal apart from a
+// real illegal instruction, so it cannot turn the fault into a panic.
+func skipFaultAddr(addr uint64) bool {
+	if GOOS != "hurd" {
+		return false
+	}
+	// Bits 63:48 of a canonical address are a sign extension of bit 47.
+	top := addr >> 48
+	if addr&(1<<47) == 0 {
+		return top != 0
+	}
+	return top != 0xffff
 }
 
 // testSetPanicOnFault tests one potentially faulting address.

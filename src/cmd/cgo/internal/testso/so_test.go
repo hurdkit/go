@@ -28,6 +28,14 @@ func testSO(t *testing.T, dir string) {
 	if runtime.GOOS == "ios" {
 		t.Skip("iOS disallows dynamic loading of user libraries")
 	}
+	if runtime.GOOS == "hurd" {
+		// The port links every binary statically (//go:cgo_ldflag "-static"
+		// in syscall/libcimports_hurd.go, needed because the cross libc has
+		// no usable dynamic set), so the Go binary cannot import symbols
+		// from the shared library these tests build: the link fails with
+		// "undefined reference" to the library's functions.
+		t.Skip("the Hurd port links binaries statically and cannot consume a shared library")
+	}
 	testenv.MustHaveGoBuild(t)
 	testenv.MustHaveExec(t)
 	testenv.MustHaveCGO(t)

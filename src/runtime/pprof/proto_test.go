@@ -118,7 +118,7 @@ func testPCs(t *testing.T) (addr1, addr2 uint64, map1, map2 *profile.Mapping) {
 		map1 = mappings[0]
 		addr2 = mappings[1].Start
 		map2 = mappings[1]
-	case "windows", "darwin", "ios":
+	case "windows", "darwin", "ios", "hurd":
 		addr1 = uint64(abi.FuncPCABIInternal(f1))
 		addr2 = uint64(abi.FuncPCABIInternal(f2))
 

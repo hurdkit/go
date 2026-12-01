@@ -1,3 +1,7 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
 // Definitions for GNU/Hurd on x86-64.
 //
 // Values were extracted from the hurdkit cross toolchain headers

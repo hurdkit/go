@@ -281,9 +281,15 @@ func TestDeltaProfileEmptyBase(t *testing.T) {
 		t.Fatalf("error finding go tool: %v", err)
 	}
 
-	out, err := testenv.Command(t, gotool, "run", filepath.Join("testdata", "delta_mutex.go")).CombinedOutput()
+	cmd := testenv.Command(t, gotool, "run", filepath.Join("testdata", "delta_mutex.go"))
+	// Parse only stdout: the go run's stderr carries build diagnostics (for
+	// example the linker warnings every Hurd link emits), and mixing them
+	// into the profile stream breaks profile.Parse.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("error running profile collection: %v\noutput: %s", err, out)
+		t.Fatalf("error running profile collection: %v\nstderr: %s", err, stderr.String())
 	}
 
 	// Log the binary output for debugging failures.

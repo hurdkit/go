@@ -11,6 +11,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+/* getproc() and __proc_pid2task come from the Hurd-specific libc pieces
+   (hurd/ and libhurduser).  The prefix's installed headers are
+   self-consistent (unlike the 3p source tree's include directory), and
+   the static libc.a group already pulls in libhurduser.a. */
+#include <hurd.h>
+#include <mach.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
@@ -309,6 +315,21 @@ long go_hurd_mkdir(const char *path, unsigned mode) {
 	return HURD_ERR(r);
 }
 
+long go_hurd_mkfifo(const char *path, unsigned mode) {
+	int dfd, owned;
+	const char *tail;
+	long r;
+	int saved;
+	if (go_hurd_split_path(AT_FDCWD, path, &dfd, &tail, &owned) < 0)
+		return -(long) errno;
+	r = mkfifoat(dfd, tail, mode);
+	saved = errno;
+	if (owned)
+		close(dfd);
+	errno = saved;
+	return HURD_ERR(r);
+}
+
 long go_hurd_rmdir(const char *path) {
 	int dfd, owned;
 	const char *tail;
@@ -531,7 +552,34 @@ long go_hurd_setgroups(int n, const gid_t *gids) {
 	return HURD_ERR(setgroups(n, gids));
 }
 
-long go_hurd_kill(int pid, int sig) { return HURD_ERR(kill(pid, sig)); }
+/* A freshly exec'd child has not registered its message port with the
+   proc server yet.  For such a task glibc's kill finds no message port,
+   falls back to the task port (sysdeps/mach/hurd/kill.c kill_port), and
+   has no task-level operation matching signal 0, so it reports EPERM
+   even though the caller owns the process.  A live task the caller may
+   signal answers proc_pid2task with a valid task port, so use that to
+   restore the expected "process exists and may be signaled" result for
+   the zero signal.  Zombies already answer kill(pid, 0) with success and
+   never reach this path. */
+long go_hurd_kill(int pid, int sig) {
+	long r = HURD_ERR(kill(pid, sig));
+	process_t proc;
+	task_t task;
+	error_t err;
+
+	if (r != -EPERM || sig != 0)
+		return r;
+	proc = getproc();
+	if (proc == MACH_PORT_NULL)
+		return r;
+	err = __proc_pid2task(proc, pid, &task);
+	if (err == KERN_SUCCESS)
+		__mach_port_deallocate(__mach_task_self(), task);
+	__mach_port_deallocate(__mach_task_self(), proc);
+	if (err == KERN_SUCCESS)
+		return 0;
+	return r;
+}
 
 long go_hurd_wait4(int pid, int *status, int options, struct rusage *ru) {
 	return HURD_ERR(wait4(pid, status, options, ru));
@@ -1079,4 +1127,205 @@ long go_hurd_fork_exec(const struct go_hurd_spawn_request *requestp) {
 	pthread_attr_destroy(&attr);
 	if (r != 0) return -r;
 	return request.result;
+}
+
+/* ---- fork+exec for spawn features posix_spawn cannot express ----
+
+   Hurd's posix_spawn has no actions or attributes for changing the child's
+   credentials or its root directory, so SysProcAttr.Credential and Chroot
+   take a fork+exec path.  Hurd fork is RPC-based, and glibc prepares the
+   malloc state across fork (sysdeps/mach/hurd/_Fork.c), so fork+exec from
+   a multithreaded process is the libc-supported route when the forkless
+   spawn cannot express the request.
+
+   Everything between fork and exec happens here in C: the forked child
+   never returns to Go code, so it cannot touch the runtime's threads,
+   stacks, or allocator.  The child-side ordering mirrors
+   syscall/exec_libc.go's forkAndExecInChild (aix/solaris).  Signals are
+   blocked around the fork so the child cannot run the Go signal handler
+   before exec (issue 18600), and the caller's mask is restored for the
+   new program, matching the spawn path's POSIX_SPAWN_SETSIGMASK.
+
+   errpipe is the close-on-exec pipe the parent reads the child's failure
+   from: a successful exec closes it (EOF means success), and any failure
+   is reported by writing one long errno before _exit. */
+struct go_hurd_spawn_cred_request {
+	const char *path;
+	char *const *argv;
+	char *const *envp;
+	int *fds;
+	unsigned long nfds;
+	const char *dir;
+	const char *chroot;
+	unsigned long setsid;
+	unsigned long setpgid;
+	unsigned long pgid;
+	unsigned long foreground;
+	long ctty;
+	unsigned long have_cred;
+	unsigned long uid;
+	unsigned long gid;
+	unsigned long no_set_groups;
+	const unsigned int *groups;
+	unsigned long ngroups;
+	int errpipe;
+};
+
+static void go_hurd_cred_childerror(int pipefd, long err) {
+	if (pipefd >= 0) {
+		long w = write(pipefd, &err, sizeof(err));
+		(void) w;
+	}
+	_exit(253);
+}
+
+static void go_hurd_spawn_cred_child(struct go_hurd_spawn_cred_request *r,
+				     const sigset_t *oldmask) {
+	int nextfd = (int) r->nfds;
+	int pipefd = r->errpipe;
+	int n = (int) r->nfds;
+	int i;
+	long err;
+
+	for (i = 0; i < n; i++)
+		if (r->fds[i] > nextfd)
+			nextfd = r->fds[i];
+	nextfd++;
+
+	/* Move the error pipe above every descriptor slot before the shuffle
+	   so the mapping below cannot clobber it (mirrors exec_libc.go). */
+	if (pipefd >= 0 && pipefd < nextfd) {
+		if (dup2(pipefd, nextfd) < 0 ||
+		    fcntl(nextfd, F_SETFD, FD_CLOEXEC) < 0)
+			_exit(253);
+		pipefd = nextfd;
+		nextfd++;
+	}
+
+	err = 0;
+	if (r->setsid && setsid() < 0) {
+		err = errno;
+		goto childerror;
+	}
+	if (r->setpgid && setpgid(0, (pid_t) r->pgid) < 0) {
+		err = errno;
+		goto childerror;
+	}
+	if (r->foreground) {
+		pid_t pgrp = (pid_t) r->pgid;
+		if (pgrp == 0)
+			pgrp = getpid();
+		if (ioctl((int) r->ctty, TIOCSPGRP, &pgrp) < 0) {
+			err = errno;
+			goto childerror;
+		}
+	}
+	/* Restore the mask after TIOCSPGRP: with signals still blocked,
+	   tcsetpgrp from a background group cannot raise SIGTTOU against
+	   the child (exec_libc.go's ordering). */
+	if (pthread_sigmask(SIG_SETMASK, oldmask, NULL) != 0) {
+		err = errno;
+		goto childerror;
+	}
+	if (r->chroot != NULL && chroot(r->chroot) < 0) {
+		err = errno;
+		goto childerror;
+	}
+	if (r->have_cred) {
+		if (!r->no_set_groups &&
+		    setgroups((int) r->ngroups, r->groups) < 0) {
+			err = errno;
+			goto childerror;
+		}
+		if (setgid((gid_t) r->gid) < 0) {
+			err = errno;
+			goto childerror;
+		}
+		if (setuid((uid_t) r->uid) < 0) {
+			err = errno;
+			goto childerror;
+		}
+	}
+	if (r->dir != NULL && chdir(r->dir) < 0) {
+		err = errno;
+		goto childerror;
+	}
+
+	/* Pass 1: lift slots whose source descriptor sits below its target
+	   index so pass 2 cannot stomp on a source it still needs. */
+	for (i = 0; i < n; i++) {
+		if (r->fds[i] >= 0 && r->fds[i] < i) {
+			if (nextfd == pipefd)
+				nextfd++;
+			if (dup2(r->fds[i], nextfd) < 0 ||
+			    fcntl(nextfd, F_SETFD, FD_CLOEXEC) < 0) {
+				err = errno;
+				goto childerror;
+			}
+			r->fds[i] = nextfd;
+			nextfd++;
+		}
+	}
+	/* Pass 2: dup every slot down; dup2 clears close-on-exec on the
+	   copy, and a slot equal to its own descriptor only needs the flag
+	   cleared so it survives the exec. */
+	for (i = 0; i < n; i++) {
+		if (r->fds[i] < 0) {
+			close(i);
+			continue;
+		}
+		if (r->fds[i] == i) {
+			if (fcntl(i, F_SETFD, 0) < 0) {
+				err = errno;
+				goto childerror;
+			}
+			continue;
+		}
+		if (dup2(r->fds[i], i) < 0) {
+			err = errno;
+			goto childerror;
+		}
+	}
+	for (i = n; i < 3; i++)
+		close(i);
+
+	execve(r->path, r->argv, r->envp);
+	err = errno;
+
+childerror:
+	go_hurd_cred_childerror(pipefd, err);
+}
+
+/* Returns the child pid in the caller (parent), or -errno on failure.
+   The child side never returns: it execs, or reports the failure on
+   errpipe and exits. */
+long go_hurd_fork_exec_cred(const struct go_hurd_spawn_cred_request *requestp) {
+	struct go_hurd_spawn_cred_request request = *requestp;
+	sigset_t blocked, oldmask;
+	pid_t pid;
+	int saved_errno;
+
+	if (pthread_sigmask(SIG_SETMASK, NULL, &oldmask) != 0)
+		return -errno;
+	sigfillset(&blocked);
+	if (pthread_sigmask(SIG_SETMASK, &blocked, NULL) != 0)
+		return -errno;
+
+	pid = fork();
+	if (pid < 0) {
+		saved_errno = errno;
+		pthread_sigmask(SIG_SETMASK, &oldmask, NULL);
+		return -(long) saved_errno;
+	}
+	if (pid > 0) {
+		pthread_sigmask(SIG_SETMASK, &oldmask, NULL);
+		return pid;
+	}
+
+	/* In the child: the only thread.  Signals stay blocked for the
+	   whole setup; go_hurd_spawn_cred_child restores the caller's
+	   mask before the exec. */
+	go_hurd_spawn_cred_child(&request, &oldmask);
+	/* Not reached. */
+	return -EIO;
 }

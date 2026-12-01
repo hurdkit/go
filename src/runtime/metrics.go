@@ -862,6 +862,20 @@ func (a *schedStatsAggregate) compute() {
 	// include system goroutines in this count because we included
 	// them above.
 	a.gTotal = uint64(gcount(true))
+	// Extra Ms are placeholders for threads created by C that may call
+	// back into Go. While the thread runs C code or waits to, its g sits
+	// in _Gdeadextra: gcount(true) counts it as alive, but it represents
+	// no goroutine that is running, runnable, or waiting, so counting it
+	// would bias the derived waiting bucket high. Bucketing it into gNonGo
+	// instead would break the exact not-in-go accounting that the
+	// NotInGoMetric cgo tests check, so exclude it from gTotal entirely.
+	// Ports whose syscall layer requires cgo (e.g. hurd) have such an M
+	// in every binary, including pure-Go programs.
+	if placeholders := uint64(extraMLength.Load()); a.gTotal > placeholders {
+		a.gTotal -= placeholders
+	} else {
+		a.gTotal = 0
+	}
 	if a.gTotal < a.gRunning+a.gRunnable+a.gNonGo {
 		a.gWaiting = 0
 	} else {

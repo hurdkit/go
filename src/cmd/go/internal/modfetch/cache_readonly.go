@@ -22,6 +22,10 @@ func isErrReadOnlyFS(err error) bool {
 	case "wasip1":
 		const EROFS = 69
 		return errors.Is(err, syscall.Errno(EROFS))
+	case "hurd":
+		// Hurd's errno table is Mach-style, so EROFS is not the Unix
+		// value 30.
+		return errors.Is(err, syscall.EROFS)
 	default: // unix and js
 		const EROFS = 30
 		return errors.Is(err, syscall.Errno(EROFS))

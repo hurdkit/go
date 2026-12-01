@@ -551,6 +551,11 @@ func CPUProfilingBroken() bool {
 	case "aix":
 		// See https://golang.org/issue/45170.
 		return true
+	case "hurd":
+		// Hurd's libc has no CPU-time timer: setitimer rejects
+		// ITIMER_PROF with ENOSYS, so the runtime never receives the
+		// SIGPROF samples the CPU profiler needs.
+		return true
 	case "ios", "dragonfly", "netbsd", "illumos", "solaris":
 		// See https://golang.org/issue/13841.
 		return true

@@ -339,6 +339,17 @@ func sigpipe() {
 }
 
 // doSigPreempt handles a preemption signal on gp.
+//
+// On Hurd, sigtrampgo can call this with the TLS g switched to gp while
+// running on gp's own stack (when the sigtrampoline did not honor
+// SA_ONSTACK). doSigPreempt must therefore be nosplit: a stack-grow
+// prologue there would run newstack on gp, which throws
+// "stack split at bad time" when the signal interrupted gp while
+// throwsplit was set (mid-newstack, cgocallback, or fork). The safety
+// checks that decide whether to inject the preemption all live in
+// isAsyncSafePoint, which is already nosplit.
+//
+//go:nosplit
 func doSigPreempt(gp *g, ctxt *sigctxt) {
 	// Check if this G wants to be preempted and is safe to
 	// preempt.
@@ -358,13 +369,17 @@ func doSigPreempt(gp *g, ctxt *sigctxt) {
 	}
 }
 
-// Hurd can deliver a signal while the interrupted thread is already using
-// its alternate signal stack. glibc then resumes the interrupted thread on
-// its normal stack, which the runtime cannot distinguish from a handler that
-// was installed without SA_ONSTACK. Until Hurd's signal delivery supports
-// nested handlers safely, disable asynchronous preemption so the runtime does
-// not send SIGURG into that state.
-const preemptMSupported = GOOS != "hurd"
+// Thread-directed signals work on Hurd: glibc-hurd's pthread_kill (htl,
+// sysdeps/hurd/htl/pt-kill.c) marks the signal pending in the target
+// thread's sigstate and wakes the process signal thread, which interrupts
+// the target and runs the handler. Verified in the guest (glibc 2.43,
+// 2026-11-29) with static C probes: pthread_kill delivers SIGURG to a
+// running thread, and a second signal delivered while the target is already
+// on its alternate signal stack is correctly nested on that stack (the
+// "resumes on the normal stack" failure mode below does not occur).
+// Without preemption a spinning goroutine starves the whole runtime:
+// no other goroutine can run and freezetheworld/tracing never complete.
+const preemptMSupported = true
 
 // preemptM sends a preemption request to the M running gp. This request may
 // be handled asynchronously and may be coalesced with other requests to
@@ -490,6 +505,50 @@ func sigtrampgo(sig uint32, info *siginfo, ctx unsafe.Pointer) {
 	}
 
 	setg(gp.m.gsignal)
+
+	if GOOS == "hurd" && sig == sigPreempt && preemptMSupported &&
+		debug.asyncpreemptoff == 0 &&
+		!(*cgo_yield != nil && gp.m.gsignal.stack == gp.m.g0.stack) {
+		// glibc-hurd can deliver a preemption request with the handler
+		// running on the interrupted goroutine's own stack instead of the
+		// alternate signal stack: the sigtrampoline falls back to
+		// ursp-128 whenever SA_ONSTACK is not honored, which was observed
+		// under fork/exec churn (rtp4c.log, 2026-11-29). Handle that case
+		// inline: doSigPreempt and its callees are nosplit-budgeted like
+		// asyncPreempt itself, and sigreturn restores the interrupted
+		// context regardless of which stack the handler ran on. Requests
+		// that landed on an extra M bound by a signal handler, or anywhere
+		// else we cannot identify, are dropped: the adjustSignalStack
+		// recovery would needm and then fatal on sigNotOnStack, and
+		// preemptM is best effort (upstream drops preempt signals that
+		// arrive on g-less threads for the same reason).
+		if gp.m.isExtraInSig {
+			// Acknowledge before dropping: preemptM only sends the
+			// next request after signalPending is cleared, so a silent
+			// drop would leave that M permanently unpreemptible.
+			gp.m.preemptGen.Add(1)
+			gp.m.signalPending.Store(0)
+			setg(gp)
+			return
+		}
+		sp := sys.GetCallerSP()
+		if gp.stack.lo <= sp && sp < gp.stack.hi {
+			// Switch TLS g to gp before calling anything with a frame:
+			// when the handler runs on the interrupted goroutine's stack
+			// (SA_ONSTACK not honored, e.g. a signal interrupting a mig
+			// RPC), any callee stack check compares that foreign SP
+			// against gsignal's guard and fatals with "morestack on
+			// gsignal" (TestStopTheWorldDeadlock, stw3.log). g=gp is also
+			// the state sigreturn must leave behind: Hurd's sigreturn
+			// does not restore the TLS base, and resuming with g still on
+			// gsignal sent the next signal into sigpanic on a non-user g
+			// (rtp4d.log).
+			setg(gp)
+			c.fixsigcode(sig)
+			doSigPreempt(gp, c)
+			return
+		}
+	}
 
 	// If some non-Go code called sigaltstack, adjust.
 	var gsignalStack gsignalStack

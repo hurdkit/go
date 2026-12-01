@@ -27,7 +27,17 @@ func setDefaultSockopts(s, family, sotype int, ipv6only bool) error {
 
 func setDefaultListenerSockopts(s int) error {
 	// Allow reuse of recently-used addresses.
-	return os.NewSyscallError("setsockopt", syscall.SetsockoptInt(s, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1))
+	//
+	// Hurd's AF_UNIX sockets reject SO_REUSEADDR with ENOPROTOOPT; the
+	// option is meaningless for unix sockets, so ignore that error
+	// instead of failing the listener.
+	if err := syscall.SetsockoptInt(s, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
+		if err == syscall.ENOPROTOOPT {
+			return nil
+		}
+		return os.NewSyscallError("setsockopt", err)
+	}
+	return nil
 }
 
 func setDefaultMulticastSockopts(s int) error {

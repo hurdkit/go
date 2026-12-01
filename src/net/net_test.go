@@ -547,6 +547,13 @@ func TestCloseUnblocksReadUDP(t *testing.T) {
 func TestNotTemporaryRead(t *testing.T) {
 	t.Parallel()
 
+	if runtime.GOOS == "hurd" {
+		// Hurd's TCP stack accepts SO_LINGER but ignores it: closing a
+		// socket sends FIN instead of RST, so the peer observes EOF
+		// rather than ECONNRESET.
+		t.Skip("Hurd's TCP stack does not implement SO_LINGER")
+	}
+
 	ln := newLocalListener(t, "tcp")
 	serverDone := make(chan struct{})
 	dialed := make(chan struct{})
