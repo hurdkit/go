@@ -977,6 +977,25 @@ func scanstack(gp *g, gcw *gcWork) int64 {
 		scanframeworker(&u.frame, &state, gcw)
 	}
 
+	// glibc-hurd can deliver a signal handler on the interrupted
+	// goroutine's own stack instead of the alternate signal stack (see
+	// runtime/os_hurd.go), so a goroutine suspended inside its handler
+	// has runtime.sigtramp in the middle of its stack: libc calls the
+	// trampoline, which cannot describe its caller, so the walk stops
+	// there. The frames above it (the libc trampoline, the kernel
+	// sigcontext and the interrupted goroutine frames) are live - the
+	// goroutine resumes in them after sigreturn - and the trampoline
+	// frame itself holds the interrupted thread's callee-saved
+	// registers, which can hold heap pointers. Scan that region
+	// conservatively: every pointer-like word pins its object, which
+	// over-approximates and keeps the precise machinery away from the
+	// non-Go frames. This mirrors the asyncPreempt/debugCallV2 treatment
+	// in scanframeworker.
+	if GOOS == "hurd" && u.frame.fn.valid() && u.frame.fn.funcID == abi.FuncID_sigtramp &&
+		gp.stktopsp > u.frame.sp {
+		scanConservative(u.frame.sp, gp.stktopsp-u.frame.sp, nil, gcw, &state)
+	}
+
 	// Find additional pointers that point into the stack from the heap.
 	// Currently this includes defers and panics. See also function copystack.
 

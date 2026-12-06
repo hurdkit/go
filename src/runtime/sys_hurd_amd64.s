@@ -25,6 +25,7 @@
 #include "go_asm.h"
 #include "go_tls.h"
 #include "textflag.h"
+#include "funcdata.h"
 
 // Offsetof(siginfo_t, si_band) on GNU/Hurd x86-64.
 #define HURD_SIGINFO_BAND 40
@@ -757,7 +758,19 @@ TEXT runtime·pthread_kill(SB), NOSPLIT, $0-20
 //
 // The synthetic siginfo lives in this frame. It cannot be allocated in Go
 // code because signal handlers must not allocate or run write barriers.
+//
+// NO_LOCAL_POINTERS: Hurd/HTL delivers the handler on the interrupted
+// thread's own stack, so this frame sits in the middle of a goroutine
+// stack that the GC may scan while the handler runs. The frame's
+// callee-saved register slots hold the interrupted goroutine's
+// registers, which can contain Go heap pointers, so the frame must not
+// be scanned by its own map: scanstack instead covers the region from
+// this frame up through the interrupted frames conservatively (see
+// mgcmark.go), which retains whatever those registers point to. The
+// synthetic siginfo holds no Go pointers. Upstream never sees these
+// frames because sigtramp runs on the gsignal stack there.
 TEXT runtime·sigtramp(SB), NOSPLIT|TOPFRAME, $144-0
+	NO_LOCAL_POINTERS
 	MOVQ	BX, 24(SP)
 	MOVQ	BP, 32(SP)
 	MOVQ	R12, 40(SP)
@@ -767,6 +780,69 @@ TEXT runtime·sigtramp(SB), NOSPLIT|TOPFRAME, $144-0
 	MOVQ	DI, AX
 	MOVQ	SI, BX
 	MOVQ	DX, CX
+	// Decide the stack the handler runs on (GOHURD.md 17.17.5). The
+	// Hurd trampoline delivers on the interrupted stack whenever
+	// SA_ONSTACK is not honored, and a handler running on a goroutine
+	// stack loses the race with copystack: shrinkstack (and growth)
+	// copy the stack under the live handler and free the old one, whose
+	// address the sigcontext still holds, so sigreturn reinstates the
+	// freed stack as the running stack. Move to the M's gsignal stack
+	// unless we are already on a stack copystack never moves (gsignal,
+	// g0) or there is no g to look the m up from. The siginfo build and
+	// the sigtrampgo call below are SP-relative, so both paths share
+	// the same frame layout; slot 72(SP) remembers the frame whose
+	// saved registers must be restored (the interrupted stack's frame
+	// after a switch, this frame otherwise).
+	get_tls(R11)
+	MOVQ	g(R11), R11
+	TESTQ	R11, R11
+	JZ	sigtramp_onstack
+	MOVQ	g_m(R11), R11
+	MOVQ	m_gsignal(R11), R9
+	TESTQ	R9, R9
+	JZ	sigtramp_onstack
+	MOVQ	(g_stack+stack_lo)(R9), R8
+	TESTQ	R8, R8
+	JZ	sigtramp_onstack
+	MOVQ	(g_stack+stack_hi)(R9), R9
+	CMPQ	SP, R9
+	JAE	sigtramp_checkg0
+	CMPQ	SP, R8
+	JAE	sigtramp_onstack		// already on gsignal
+sigtramp_checkg0:
+	MOVQ	m_g0(R11), R10
+	TESTQ	R10, R10
+	JZ	sigtramp_switch
+	MOVQ	(g_stack+stack_lo)(R10), R8
+	TESTQ	R8, R8
+	JZ	sigtramp_switch
+	CMPQ	SP, R8
+	JB	sigtramp_switch
+	MOVQ	(g_stack+stack_hi)(R10), R8
+	CMPQ	SP, R8
+	JAE	sigtramp_switch
+	JMP	sigtramp_onstack		// already on g0
+sigtramp_switch:
+	LEAQ	-192(R9), R9
+	ANDQ	$-16, R9
+	MOVQ	24(SP), R8
+	MOVQ	R8, 24(R9)
+	MOVQ	32(SP), R8
+	MOVQ	R8, 32(R9)
+	MOVQ	40(SP), R8
+	MOVQ	R8, 40(R9)
+	MOVQ	48(SP), R8
+	MOVQ	R8, 48(R9)
+	MOVQ	56(SP), R8
+	MOVQ	R8, 56(R9)
+	MOVQ	64(SP), R8
+	MOVQ	R8, 64(R9)
+	MOVQ	SP, 72(R9)			// the frame to restore registers from
+	MOVQ	R9, SP
+	JMP	sigtramp_build
+sigtramp_onstack:
+	MOVQ	SP, 72(SP)
+sigtramp_build:
 	MOVQ	$0, 80(SP)
 	MOVQ	$0, 88(SP)
 	MOVQ	$0, 96(SP)
@@ -785,6 +861,7 @@ sigtramp_no_fault:
 	MOVQ	BX, 8(SP)			// info
 	MOVQ	CX, 16(SP)			// sigcontext
 	CALL	·sigtrampgo(SB)
+	MOVQ	72(SP), SP
 	MOVQ	24(SP), BX
 	MOVQ	32(SP), BP
 	MOVQ	40(SP), R12

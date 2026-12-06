@@ -30,6 +30,7 @@ var funcIDs = map[string]abi.FuncID{
 	"runFinalizers":      abi.FuncID_runFinalizers,
 	"runCleanups":        abi.FuncID_runCleanups,
 	"sigpanic":           abi.FuncID_sigpanic,
+	"sigtramp":           abi.FuncID_sigtramp,
 	"systemstack_switch": abi.FuncID_systemstack_switch,
 	"systemstack":        abi.FuncID_systemstack,
 

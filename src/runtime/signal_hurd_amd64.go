@@ -35,6 +35,25 @@ func (c *sigctxt) rdx() uint64 { return c.regs().sc_rdx }
 func (c *sigctxt) rdi() uint64 { return c.regs().sc_rdi }
 func (c *sigctxt) rsi() uint64 { return c.regs().sc_rsi }
 func (c *sigctxt) rbp() uint64 { return c.regs().sc_rbp }
+
+// rsp returns the stack pointer of the interrupted thread.
+//
+// glibc-hurd's signal trampoline copies the interrupted thread state into
+// the sigcontext (sysdeps/mach/hurd/x86/trampoline.c, the memcpy into
+// scp->sc_i386_thread_state) *before* it points the thread state at the
+// signal frame (state->basic.ursp = sigsp). The sigcontext therefore
+// never sees the signal frame's stack pointer: sc_ursp and sc_rsp both
+// hold the stack pointer the thread had when the signal was delivered
+// (the trampoline's "gratuitous esp slot" copy of the same value).
+//
+// That is the pointer the runtime needs: it is the interrupted context's
+// stack pointer, and it is also the field sigreturn restores, so rsp()
+// and set_rsp() must agree on sc_ursp.
+//
+// The signal *frame* lives elsewhere (below the interrupted stack pointer,
+// or on the alternate signal stack when SA_ONSTACK is honored); the
+// runtime never needs it, because sigreturn reconstructs the interrupted
+// context from the sigcontext alone.
 func (c *sigctxt) rsp() uint64 { return c.regs().sc_ursp }
 func (c *sigctxt) r8() uint64  { return c.regs().sc_r8 }
 func (c *sigctxt) r9() uint64  { return c.regs().sc_r9 }

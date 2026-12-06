@@ -592,6 +592,19 @@ func (u *unwinder) finishInternal() {
 	// stopped nicely, and the stack walk may not be able to complete.
 	gp := u.g.ptr()
 	if u.flags&(unwindPrintErrors|unwindSilentErrors) == 0 && u.frame.sp != gp.stktopsp {
+		// glibc-hurd can deliver a signal handler on the interrupted
+		// goroutine's own stack instead of the alternate signal stack
+		// (see runtime/os_hurd.go), so a goroutine suspended inside its
+		// handler has runtime.sigtramp in the middle of its stack: libc
+		// calls the trampoline, so sigtramp cannot describe its caller and
+		// the walk stops there. The frames above it (the libc trampoline,
+		// the kernel sigcontext and the interrupted goroutine frames) are
+		// live - the goroutine resumes in them after sigreturn - and
+		// scanstack scans that region conservatively (see mgcmark.go), so
+		// the stack is covered even though the walk cannot describe it.
+		if GOOS == "hurd" && u.frame.fn.valid() && u.frame.fn.funcID == abi.FuncID_sigtramp {
+			return
+		}
 		print("runtime: g", gp.goid, ": frame.sp=", hex(u.frame.sp), " top=", hex(gp.stktopsp), "\n")
 		print("\tstack=[", hex(gp.stack.lo), "-", hex(gp.stack.hi), "\n")
 		throw("traceback did not unwind completely")

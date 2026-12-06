@@ -528,6 +528,17 @@ func minit() {
 // actual pthread stack bounds. mstart0 only receives the stack size on Hurd,
 // so without this lookup a signal delivered on the pthread stack cannot be
 // recognized as a system-stack signal.
+//
+// HTL describes the initial thread's stack with vm_region on
+// __libc_stack_end, but Hurd's exec/glibc startup carves the top page of the
+// initial stack into a separate region (a guard page above the last usable
+// page), so vm_region reports only that last page (4 KiB) as the "stack".
+// Adopting that as g0's bounds overflows g0 immediately ("morestack on g0"
+// in minitSignals). Accept HTL's answer only when it is plausible and
+// contains the current SP; otherwise fall back to a generous synthetic
+// window covering the initial thread's real stack (16 MiB, see
+// mach_setup_thread in glibc). Go-created threads always get their full
+// stack recorded at pthread_create time, so they take the HTL path.
 func initHurdStackBounds(mp *m) {
 	var attr [pthreadAttrSize]byte
 	if err := pthread_getattr_np(mp.procid, &attr[0]); err != 0 {
@@ -538,12 +549,25 @@ func initHurdStackBounds(mp *m) {
 		throw("pthread_attr_getstack")
 	}
 	pthread_attr_destroy(&attr[0])
-	if stackSize == 0 || stackAddr+stackSize < stackAddr {
-		throw("invalid pthread stack bounds")
+	pageSize := getPageSize()
+	var anchor byte
+	sp := uintptr(unsafe.Pointer(&anchor))
+	if stackSize >= minPlausibleG0Stack && sp >= stackAddr && sp < stackAddr+stackSize {
+		setG0Stack(mp, stackAddr, stackAddr+stackSize)
+		return
 	}
-	mp.g0.stack.lo = stackAddr
-	mp.g0.stack.hi = stackAddr + stackSize
-	mp.g0.stackguard0 = stackAddr + stackGuard
+	hi := (sp + pageSize) &^ (pageSize - 1) + 2*pageSize
+	lo := hi - initialThreadStackSize - 2*pageSize
+	setG0Stack(mp, lo, hi)
+}
+
+const minPlausibleG0Stack = 512 << 10   // 512 KiB; Go-created threads get 1 MiB
+const initialThreadStackSize = 16 << 20 // glibc's STACK_SIZE for the initial thread
+
+func setG0Stack(mp *m, lo, hi uintptr) {
+	mp.g0.stack.lo = lo
+	mp.g0.stack.hi = hi
+	mp.g0.stackguard0 = lo + stackGuard
 	mp.g0.stackguard1 = mp.g0.stackguard0
 }
 

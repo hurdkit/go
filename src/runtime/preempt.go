@@ -459,6 +459,21 @@ func isAsyncSafePoint(gp *g, pc, sp, lr uintptr) (bool, uintptr) {
 		return false, 0
 	}
 
+	if GOOS == "hurd" && sp >= gp.stack.hi {
+		// On Hurd the signal handler runs on the interrupted thread's
+		// own stack (glibc-hurd's trampoline falls back to ursp-128
+		// whenever SA_ONSTACK is not honored), and the runtime's
+		// sigtramp frame ends up in the middle of a goroutine stack.
+		// The interrupted stack pointer is still the goroutine's own,
+		// but only if the goroutine really was running on its stack:
+		// the check below rejects pointers below gp.stack.lo, and this
+		// one rejects pointers at or above gp.stack.hi. Injecting a
+		// preemption into a context that was not running on the
+		// goroutine's own stack would resume it there and leave
+		// gp.sched.sp outside gp.stack (GOHURD.md 17.16.2).
+		return false, 0
+	}
+
 	// If we're in the middle of a secret computation, we can't
 	// allow any conservative scanning of stacks, as that may lead
 	// to secrets leaking out from the stack into work buffers.

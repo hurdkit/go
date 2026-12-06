@@ -6561,6 +6561,21 @@ func checkdead() {
 		run0 = 1
 	}
 
+	// Hurd binaries are always built with cgo (static external linking
+	// is mandatory on this port), so iscgo is always true and the
+	// !iscgo allowance above never applies. The cgo extra M allocated
+	// at startup by mstartm0 nevertheless sits in allm with its
+	// placeholder goroutine in _Gdeadextra once it has been bound by
+	// a signal handler and returned via dropm, inflating run by one
+	// forever and suppressing deadlock detection entirely. Apply the
+	// same allowance on Hurd whenever an extra M exists, mirroring
+	// the !iscgo case: the forEachG scan below still throws if any
+	// non-system goroutine is runnable/running/in a syscall, so a
+	// live cgo callback cannot be masked.
+	if GOOS == "hurd" && cgoHasExtraM && extraMLength.Load() > 0 {
+		run0 = 1
+	}
+
 	run := mcount() - sched.nmidle - sched.nmidlelocked - sched.nmsys
 	if run > run0 {
 		return
