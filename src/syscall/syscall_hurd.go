@@ -160,12 +160,38 @@ func (w WaitStatus) String() string {
 // underscore-prefixed names, so it is stated here.
 const AT_FDCWD = -100
 
-// The raw trap interface does not exist on Hurd; these stubs keep the
-// generic Exec fallback compilable. It is never selected: exec_unix.go
-// routes hurd to execveLibc.
+// The raw trap interface does not exist on Hurd (there is no syscall
+// instruction to trap to; libc is the interface), so the Syscall
+// family is stubbed with ENOSYS for API parity with the other Unix
+// ports. Nothing in the port calls them: exec_unix.go routes hurd to
+// execveLibc, and every operation goes through the libc trampolines
+// below. Code that needs a raw trap on Hurd must use the typed
+// wrappers instead.
 const SYS_EXECVE = 0
 
+// The uintptrkeepalive annotations match the other Unix ports: without
+// them these stubs inline at call sites, and the compiler test
+// live_uintptrkeepalive.go (which expects a real Syscall call keeping
+// converted pointers alive) fails on Hurd. They are inert here since
+// the bodies touch no arguments, but they keep the API contract and
+// test expectations identical across ports.
+//go:uintptrkeepalive
+//go:nosplit
+func Syscall(trap, a1, a2, a3 uintptr) (r1, r2 uintptr, err Errno) {
+	return 0, 0, ENOSYS
+}
+
+//go:uintptrkeepalive
+//go:nosplit
+func Syscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err Errno) {
+	return 0, 0, ENOSYS
+}
+
 func RawSyscall(trap, a1, a2, a3 uintptr) (r1, r2 uintptr, err Errno) {
+	return 0, 0, ENOSYS
+}
+
+func RawSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err Errno) {
 	return 0, 0, ENOSYS
 }
 
@@ -179,6 +205,7 @@ func libcPread(fd, buf, n, off uintptr) int64
 func libcPwrite(fd, buf, n, off uintptr) int64
 func libcLseek(fd, off, whence uintptr) int64
 func libcPipe(fds uintptr) int64
+func libcPipe2(fds, flags uintptr) int64
 func libcDup(fd uintptr) int64
 func libcDup2(from, to uintptr) int64
 func libcDup3(from, to, flags uintptr) int64
@@ -193,6 +220,7 @@ func libcFstatat(fd, path, st, flags uintptr) int64
 func libcRename(oldpath, newpath uintptr) int64
 func libcMkdir(path, mode uintptr) int64
 func libcMkfifo(path, mode uintptr) int64
+func libcMknod(path, mode, dev uintptr) int64
 func libcRmdir(path uintptr) int64
 func libcUnlink(path uintptr) int64
 func libcLink(oldpath, newpath uintptr) int64
@@ -256,6 +284,7 @@ func libcBind(fd, sa, len uintptr) int64
 func libcConnect(fd, sa, len uintptr) int64
 func libcListen(fd, n uintptr) int64
 func libcAccept(fd, sa, len uintptr) int64
+func libcAccept4(fd, sa, len, flags uintptr) int64
 func libcGetsockname(fd, sa, len uintptr) int64
 func libcGetpeername(fd, sa, len uintptr) int64
 func libcSetsockopt(fd, level, name, val, len uintptr) int64
@@ -479,6 +508,22 @@ func Pipe(p []int) error {
 	return nil
 }
 
+// Pipe2 creates a pipe with flags (O_NONBLOCK/O_CLOEXEC) applied to
+// both ends atomically, unlike Pipe followed by fcntl.
+func Pipe2(p []int, flags int) error {
+	if len(p) != 2 {
+		return EINVAL
+	}
+	var pp [2]int32
+	r := libcPipe2(uintptr(unsafe.Pointer(&pp[0])), uintptr(flags))
+	if r < 0 {
+		return Errno(-r)
+	}
+	p[0] = int(pp[0])
+	p[1] = int(pp[1])
+	return nil
+}
+
 func pipe() (r int, w int, err error) {
 	var pp [2]int32
 	ret := libcPipe(uintptr(unsafe.Pointer(&pp[0])))
@@ -603,6 +648,21 @@ func Mkdir(path string, mode uint32) (err error) {
 		return err
 	}
 	if r := libcMkdir(uintptr(unsafe.Pointer(p)), uintptr(mode)); r < 0 {
+		return Errno(-r)
+	}
+	return nil
+}
+
+// Mknod creates a device file or FIFO at path. The mode argument
+// carries the file type (S_IFREG, S_IFCHR, S_IFBLK, S_IFIFO, ...)
+// plus permission bits; dev encodes the device numbers for device
+// files and is ignored for regular files and FIFOs.
+func Mknod(path string, mode uint32, dev uint64) (err error) {
+	p, err := BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	if r := libcMknod(uintptr(unsafe.Pointer(p)), uintptr(mode), uintptr(dev)); r < 0 {
 		return Errno(-r)
 	}
 	return nil
@@ -1030,6 +1090,25 @@ func ReadDirent(fd int, buf []byte) (n int, err error) {
 	return int(r), nil
 }
 
+// Getdirentries reads directory entries into buf, in the BSD
+// getdirentries format, resuming at *basep. Hurd glibc's
+// getdirentries is an always-failing stub, so this rides the same
+// readdir emulation as ReadDirent: the resume index travels through
+// *basep directly (instead of the fd-keyed table ReadDirent uses),
+// matching the BSD contract other ports expose.
+func Getdirentries(fd int, buf []byte, basep *uintptr) (n int, err error) {
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	base := int64(*basep)
+	r := libcGetdirentries(uintptr(fd), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&base)))
+	if r < 0 {
+		return int(r), Errno(-r)
+	}
+	*basep = uintptr(base)
+	return int(r), nil
+}
+
 // GetRandom implements the getrandom(2) syscall over libc.
 func GetRandom(p []byte, flags int) (n int, err error) {
 	if len(p) == 0 {
@@ -1060,6 +1139,41 @@ func Accept(fd int) (nfd int, sa Sockaddr, err error) {
 		return 0, nil, err
 	}
 	return
+}
+
+// Accept4 is accept with SOCK_NONBLOCK/SOCK_CLOEXEC flags applied to
+// the new descriptor atomically.
+func Accept4(fd, flags int) (nfd int, sa Sockaddr, err error) {
+	var rsa RawSockaddrAny
+	var len _Socklen = SizeofSockaddrAny
+	nfd, err = accept4(fd, &rsa, &len, flags)
+	if err != nil {
+		return
+	}
+	if len > SizeofSockaddrAny {
+		len = SizeofSockaddrAny
+	}
+	sa, err = anyToSockaddr(&rsa)
+	if err != nil {
+		Close(nfd)
+		return 0, nil, err
+	}
+	return
+}
+
+func accept4(fd int, rsa *RawSockaddrAny, len *_Socklen, flags int) (nfd int, err error) {
+	var l uint32
+	if len != nil {
+		l = uint32(*len)
+	}
+	r := libcAccept4(uintptr(fd), uintptr(unsafe.Pointer(rsa)), uintptr(unsafe.Pointer(&l)), uintptr(flags))
+	if len != nil {
+		*len = _Socklen(l)
+	}
+	if r < 0 {
+		return -1, Errno(-r)
+	}
+	return int(r), nil
 }
 
 func Shutdown(fd int, how int) error {

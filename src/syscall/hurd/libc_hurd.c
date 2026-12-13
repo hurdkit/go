@@ -21,6 +21,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <spawn.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
@@ -42,8 +43,13 @@
 #include <utime.h>
 
 /* unistd.h on Hurd does not declare dup3 without a feature macro; the
-   prototype is stable, so declare it directly. */
+   prototype is stable, so declare it directly. <sys/socket.h> guards
+   accept4 (and unistd.h pipe2) the same way; declare both directly for
+   the same reason (keeping the C file's feature level identical to
+   types_hurd.go's matters more than the macros). */
 extern int dup3(int, int, int);
+extern int accept4(int, struct sockaddr *, socklen_t *, int);
+extern int pipe2(int *, int);
 
 /* POSIX_SPAWN_SETSID is guarded by __USE_GNU in <spawn.h>; the value is
    taken from the installed header so the feature macro is not needed
@@ -205,6 +211,8 @@ long go_hurd_lseek(int fd, long off, int whence) {
 
 long go_hurd_pipe(int fds[2]) { return HURD_ERR(pipe(fds)); }
 
+long go_hurd_pipe2(int fds[2], int flags) { return HURD_ERR(pipe2(fds, flags)); }
+
 long go_hurd_dup(int fd) { return HURD_ERR(dup(fd)); }
 
 long go_hurd_dup2(int oldfd, int newfd) { return HURD_ERR(dup2(oldfd, newfd)); }
@@ -313,6 +321,10 @@ long go_hurd_mkdir(const char *path, unsigned mode) {
 		close(dfd);
 	errno = saved;
 	return HURD_ERR(r);
+}
+
+long go_hurd_mknod(const char *path, unsigned mode, unsigned long dev) {
+	return HURD_ERR(mknod(path, mode, (dev_t)dev));
 }
 
 long go_hurd_mkfifo(const char *path, unsigned mode) {
@@ -753,6 +765,10 @@ long go_hurd_accept(int fd, struct sockaddr *sa, socklen_t *len) {
 	return HURD_ERR(accept(fd, sa, len));
 }
 
+long go_hurd_accept4(int fd, struct sockaddr *sa, socklen_t *len, int flags) {
+	return HURD_ERR(accept4(fd, sa, len, flags));
+}
+
 long go_hurd_getsockname(int fd, struct sockaddr *sa, socklen_t *len) {
 	return HURD_ERR(getsockname(fd, sa, len));
 }
@@ -993,8 +1009,16 @@ long go_hurd_execve(const char *path, char *const argv[], char *const envp[]) {
    with the number of open descriptors, so the required C stack is much
    larger than a Go goroutine stack. Run the spawn on a short-lived pthread
    with a stack large enough for those copies instead of overrunning the
-   goroutine stack and corrupting neighboring goroutines. */
-#define GO_HURD_SPAWN_STACK_SIZE (256 * 1024)
+   goroutine stack and corrupting neighboring goroutines.
+
+   8 MiB, not the 256 KiB this used to be: the cmd/go battery process
+   accumulates hundreds of open descriptors (every concurrently running
+   tool's pipes), and spawni's alloca copies scale with the whole table.
+   At 256 KiB the copy walked off the pthread stack into whatever mapping
+   followed it, silently corrupting adjacent memory; the symptom was
+   spawns failing with a garbage working directory once the table grew
+   past a few hundred entries. */
+#define GO_HURD_SPAWN_STACK_SIZE (8 * 1024 * 1024)
 
 struct go_hurd_spawn_request {
 	const char *path;
@@ -1017,6 +1041,9 @@ static long go_hurd_fork_exec_impl(struct go_hurd_spawn_request *request) {
 	pid_t pid = -1;
 	int nfds = (int) request->nfds;
 	int ctty = (int) request->ctty;
+	int dirfd = -1;
+	int orig_dirfd = -1;
+	int *lifted = NULL;
 	int r, i;
 	short flags = POSIX_SPAWN_SETSIGMASK;
 
@@ -1029,11 +1056,131 @@ static long go_hurd_fork_exec_impl(struct go_hurd_spawn_request *request) {
 	}
 	r = posix_spawnattr_setsigmask(&sa, &request->sigmask);
 	if (r != 0) goto fail;
-	for (i = 0; i < nfds; i++) {
-		if (request->fds[i] == i) continue;
-		if (request->fds[i] < 0) continue;
-		r = posix_spawn_file_actions_adddup2(&fa, request->fds[i], i);
-		if (r != 0) goto fail;
+
+	/* Open the working directory before queuing any file actions.
+	   Wire pass 2 below dup2's onto child slots in [0, nfds) and
+	   lifts threatened sources to scratch slots above every source;
+	   the fchdir action reads child slot dirfd at spawn time, so
+	   dirfd must be unambiguously above that range (or lifted into
+	   it) or a dup2 onto the same number replaces the directory with
+	   the dup2 source (spawni then fails ENOTDIR). Opening it here,
+	   before the lifts are queued, also keeps it out of the scratch
+	   arithmetic: scratch starts above max(source, dirfd). */
+	if (request->dir != NULL) {
+		/* go_hurd_open returns -errno on failure (the file's
+		   convention); plain open() thresholds long paths at
+		   libc's dir_lookup inline limit (1023 bytes, see
+		   go_hurd_split_path). */
+		dirfd = (int) go_hurd_open(request->dir,
+					   O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+					   0);
+		orig_dirfd = dirfd;
+		if (dirfd < 0) {
+			r = -dirfd;
+			goto fail;
+		}
+	}
+	if (nfds > 0) {
+		lifted = malloc((size_t) nfds * sizeof(int));
+		if (lifted == NULL) {
+			r = ENOMEM;
+			goto fail;
+		}
+	}
+	{
+		/* Two-pass wiring (mirrors the cred path): lift only the
+		   sources pass 2 would clobber before reading them, i.e.
+		   slots whose source sits below its target index
+		   (fds[i] in [0,i)) and whose source slot does not keep
+		   its own descriptor (fds[fds[i]] != fds[i]); a source at
+		   or above its target is only overwritten after its own
+		   wire step, and an identity source slot is written
+		   exactly once, with itself, so every slot sourcing it
+		   sees the right contents at any wire order. Identity
+		   sources matter beyond thrift: a wide spawn whose many
+		   slots share one low identity source (the cmd/go
+		   battery passing one descriptor to hundreds of child
+		   slots) would otherwise lift hundreds of times, pushing
+		   scratch targets past RLIMIT_NOFILE, where spawni's
+		   EXPAND_DTABLE refuses to grow (verified in-guest:
+		   expand_to past the 1024 soft limit wedged the spawn).
+		   Lifting every in-range source instead would also expand
+		   the child descriptor table to ~2*nfds on every spawn,
+		   and glibc spawni's EXPAND_DTABLE alloca copies grow the
+		   stack quadratically in that width: a few hundred
+		   lifted identities already overflow even an 8 MiB
+		   stack (verified in-guest), so minimality here is a
+		   correctness requirement, not a tuning choice. */
+		int maxfd = nfds;
+		int scratch;
+		int widest = nfds - 1;
+		int nlifts = 0;
+		for (i = 0; i < nfds; i++) {
+			int src = request->fds[i];
+			lifted[i] = -1;
+			if (src > maxfd) maxfd = src;
+			if (src >= 0 && src < i && request->fds[src] != src)
+				nlifts++;
+		}
+		if (dirfd > maxfd) maxfd = dirfd;
+		scratch = maxfd + 1;
+		/* Pre-expand the child table with one sacrificial dup2
+		   past the last scratch slot the lifts will occupy
+		   (above every source, dirfd, and wire target, so it
+		   cannot alias anything later actions read: a sacrificial
+		   dup2 onto maxfd corrupts whichever source or dirfd
+		   happens to live at maxfd, replacing it before its wire
+		   step). glibc spawni grows its descriptor arrays with
+		   EXPAND_DTABLE, which alloca-copies all four arrays on
+		   every expansion and never reclaims the copies:
+		   sequential targets retain O(n^2) stack (dies near
+		   n=320 even on the 8 MiB spawn pthread stack; the
+		   unbounded main-thread stack survives, which is why the
+		   same sequence passes in a plain C program, and a
+		   process that already holds ~900 descriptors never
+		   expands at all, which masked this in early probes).
+		   Expanding once to the final width makes every later
+		   dup2 here allocation-free. */
+		if (widest >= 0) {
+			int src0 = -1;
+			int expand_to = scratch + nlifts;
+			if (dirfd >= 0 && dirfd < nfds) expand_to++;
+			for (i = 0; i < nfds; i++) {
+				if (request->fds[i] >= 0) {
+					src0 = request->fds[i];
+					break;
+				}
+			}
+			if (src0 >= 0) {
+				r = posix_spawn_file_actions_adddup2(&fa, src0, expand_to);
+				if (r != 0) goto fail;
+			}
+		}
+		for (i = 0; i < nfds; i++) {
+			int src = request->fds[i];
+			if (src < 0 || src >= i || request->fds[src] == src) continue;
+			r = posix_spawn_file_actions_adddup2(&fa, src, scratch);
+			if (r != 0) goto fail;
+			lifted[i] = scratch++;
+		}
+		/* The directory descriptor itself: if it sits in the
+		   target range, a wire dup2 onto its slot would replace
+		   it before the fchdir action reads it. Lift it above
+		   the scratch block so no wire step can touch it; the
+		   fchdir action then names the lifted slot. Slots at or
+		   above nfds keep the original number, which no wire
+		   step targets. */
+		if (dirfd >= 0 && dirfd < nfds) {
+			r = posix_spawn_file_actions_adddup2(&fa, dirfd, scratch);
+			if (r != 0) goto fail;
+			dirfd = scratch++;
+		}
+		for (i = 0; i < nfds; i++) {
+			if (request->fds[i] < 0) continue;
+			int src = lifted[i] >= 0 ? lifted[i] : request->fds[i];
+			r = posix_spawn_file_actions_adddup2(&fa, src, i);
+			if (r != 0) goto fail;
+		}
 	}
 	/* A descriptor of -1 marks a slot that must be closed in the child.
 	   The copies above are made first, because a slot may also be the
@@ -1047,14 +1194,14 @@ static long go_hurd_fork_exec_impl(struct go_hurd_spawn_request *request) {
 		r = posix_spawn_file_actions_addclose(&fa, i);
 		if (r != 0) goto fail;
 	}
-	if (request->dir != NULL) {
-		r = posix_spawn_file_actions_addchdir_np(&fa, request->dir);
-		if (r != 0) goto fail;
-	}
 	if (ctty >= 0) {
 		r = posix_spawn_file_actions_addtcsetpgrp_np(&fa, ctty);
 		if (r != 0) goto fail;
 	}
+	/* Session and process-group attributes apply on every path,
+	   dir or no dir: posix_spawn reads them from sa regardless of
+	   file actions, and skipping them on the dir path lost Setsid
+	   and Setpgid for Dir spawns. */
 	if (request->setsid) flags |= GO_HURD_POSIX_SPAWN_SETSID;
 	if (request->setpgid) {
 		flags |= POSIX_SPAWN_SETPGROUP;
@@ -1065,13 +1212,30 @@ static long go_hurd_fork_exec_impl(struct go_hurd_spawn_request *request) {
 		r = posix_spawnattr_setflags(&sa, flags);
 		if (r != 0) goto fail;
 	}
+	if (dirfd >= 0) {
+		r = posix_spawn_file_actions_addfchdir_np(&fa, dirfd);
+		if (r != 0) goto fail;
+	}
 	r = posix_spawn(&pid, request->path, &fa, &sa, request->argv,
 	                request->envp);
+	/* dirfd may have been lifted to a scratch slot number above;
+	   close() here uses that same variable. The parent's real
+	   descriptor is the one go_hurd_open returned (dirfd before
+	   any lift), so closing after a lift closes a number the
+	   parent never opened. Track the parent number separately:
+	   it is restored from orig_dirfd before closing. */
+	if (orig_dirfd >= 0) {
+		close(orig_dirfd);
+		orig_dirfd = -1;
+	}
+	free(lifted);
+	lifted = NULL;
 	if (r != 0) goto fail;
 	posix_spawnattr_destroy(&sa);
 	posix_spawn_file_actions_destroy(&fa);
 	return pid;
 fail:
+	if (orig_dirfd >= 0) close(orig_dirfd);
 	posix_spawnattr_destroy(&sa);
 	posix_spawn_file_actions_destroy(&fa);
 	return -hurd_spawn_error(r);
@@ -1169,6 +1333,7 @@ struct go_hurd_spawn_cred_request {
 	const unsigned int *groups;
 	unsigned long ngroups;
 	int errpipe;
+	unsigned long noctty;
 };
 
 static void go_hurd_cred_childerror(int pipefd, long err) {
@@ -1208,6 +1373,20 @@ static void go_hurd_spawn_cred_child(struct go_hurd_spawn_cred_request *r,
 		goto childerror;
 	}
 	if (r->setpgid && setpgid(0, (pid_t) r->pgid) < 0) {
+		err = errno;
+		goto childerror;
+	}
+	/* Detach fd 0 from the controlling terminal (SysProcAttr.Noctty):
+	   POSIX requires the child not acquire a ctty via fd 0. Runs
+	   before the fd shuffle, while fd 0 still names the inherited
+	   terminal; a session leader without Setsid keeps its session,
+	   only the tty association is voided. ENOTTY (fd 0 is not a tty)
+	   is success here, as is a negative errno: glibc-hurd's
+	   TIOCNOTTY (implemented in the C library, not via __hurd_fail)
+	   leaves a negative Mach error in errno when the device has no
+	   tty association to void (verified in-guest on /dev/null:
+	   errno=-303). Hurd errnos proper are never negative. */
+	if (r->noctty && ioctl(0, TIOCNOTTY) < 0 && errno != ENOTTY && errno > 0) {
 		err = errno;
 		goto childerror;
 	}

@@ -137,6 +137,21 @@ TEXT ·libcPipe(SB), NOSPLIT, $0-16
 	CALL	runtime·exitsyscall<ABIInternal>(SB)
 	RET
 
+// func libcPipe2(fds unsafe.Pointer, flags uintptr) int64
+TEXT ·libcPipe2(SB), NOSPLIT, $0-24
+	CALL	runtime·entersyscall<ABIInternal>(SB)
+	MOVQ	$go_hurd_pipe2(SB), AX
+	MOVQ	fds+0(FP), BX
+	MOVQ	flags+8(FP), CX
+	XORL	DI, DI
+	XORL	SI, SI
+	XORL	R8, R8
+	XORL	R9, R9
+	CALL	runtime·hurdCall6<ABIInternal>(SB)
+	MOVQ	AX, ret+16(FP)
+	CALL	runtime·exitsyscall<ABIInternal>(SB)
+	RET
+
 // func libcDup(fd uintptr) int64
 TEXT ·libcDup(SB), NOSPLIT, $0-16
 	CALL	runtime·entersyscall<ABIInternal>(SB)
@@ -359,6 +374,21 @@ TEXT ·libcMkfifo(SB), NOSPLIT, $0-24
 	XORL	R9, R9
 	CALL	runtime·hurdCall6<ABIInternal>(SB)
 	MOVQ	AX, ret+16(FP)
+	CALL	runtime·exitsyscall<ABIInternal>(SB)
+	RET
+
+// func libcMknod(path uintptr, mode uintptr, dev uintptr) int64
+TEXT ·libcMknod(SB), NOSPLIT, $0-32
+	CALL	runtime·entersyscall<ABIInternal>(SB)
+	MOVQ	$go_hurd_mknod(SB), AX
+	MOVQ	path+0(FP), BX
+	MOVQ	mode+8(FP), CX
+	MOVQ	dev+16(FP), DI
+	XORL	SI, SI
+	XORL	R8, R8
+	XORL	R9, R9
+	CALL	runtime·hurdCall6<ABIInternal>(SB)
+	MOVQ	AX, ret+24(FP)
 	CALL	runtime·exitsyscall<ABIInternal>(SB)
 	RET
 
@@ -1079,6 +1109,21 @@ TEXT ·libcAccept(SB), NOSPLIT, $0-32
 	XORL	R9, R9
 	CALL	runtime·hurdCall6<ABIInternal>(SB)
 	MOVQ	AX, ret+24(FP)
+	CALL	runtime·exitsyscall<ABIInternal>(SB)
+	RET
+
+// func libcAccept4(fd uintptr, sa unsafe.Pointer, len uintptr, flags uintptr) int64
+TEXT ·libcAccept4(SB), NOSPLIT, $0-40
+	CALL	runtime·entersyscall<ABIInternal>(SB)
+	MOVQ	$go_hurd_accept4(SB), AX
+	MOVQ	fd+0(FP), BX
+	MOVQ	sa+8(FP), CX
+	MOVQ	len+16(FP), DI
+	MOVQ	flags+24(FP), SI
+	XORL	R8, R8
+	XORL	R9, R9
+	CALL	runtime·hurdCall6<ABIInternal>(SB)
+	MOVQ	AX, ret+32(FP)
 	CALL	runtime·exitsyscall<ABIInternal>(SB)
 	RET
 

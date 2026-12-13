@@ -66,6 +66,7 @@ type libcSpawnCredRequest struct {
 	groups      uintptr
 	ngroups     uintptr
 	errpipe     uintptr
+	noctty      uintptr
 }
 
 // forkExecPipe opens a pipe whose ends are close-on-exec, so a successful
@@ -110,15 +111,23 @@ type SysProcAttr struct {
 func forkAndExecFailureCleanup(attr *ProcAttr, sys *SysProcAttr) {
 }
 
-func forkAndExecInChild(argv0 *byte, argv, envv []*byte, chroot *byte, dir *byte, attr *ProcAttr, sys *SysProcAttr, pipe int) (pid int, err1 Errno) {
-	if chroot != nil || sys.Credential != nil {
-		return forkAndExecInChildCred(argv0, argv, envv, chroot, dir, attr, sys, pipe)
-	}
+// spawnWideFileThreshold routes wide descriptor tables through the
+// fork+exec helper instead of posix_spawn. glibc's Hurd spawni copies
+// the parent descriptor table into alloca arrays and retains a copy
+// per expansion; at widths past a few hundred targets it intermittently
+// wedges the spawn worker (parent spins in system time inside the
+// join, no child appears) in multi-threaded Go processes, while the
+// fork helper's child does real dup2 shuffling with no table copies.
+// 64 keeps every ordinary spawn on the spawn path.
+const spawnWideFileThreshold = 64
 
-	// posix_spawn has no controlling-terminal-detach action; refuse
-	// rather than silently ignore it.
-	if sys.Noctty {
-		return 0, ENOSYS
+func forkAndExecInChild(argv0 *byte, argv, envv []*byte, chroot *byte, dir *byte, attr *ProcAttr, sys *SysProcAttr, pipe int) (pid int, err1 Errno) {
+	// posix_spawn cannot change credentials or root directory, detach
+	// fd 0 from the controlling terminal (Noctty), or safely wire very
+	// wide descriptor tables (see spawnWideFileThreshold); those take
+	// the fork+exec helper, whose child performs each step directly.
+	if chroot != nil || sys.Credential != nil || sys.Noctty || len(attr.Files) > spawnWideFileThreshold {
+		return forkAndExecInChildCred(argv0, argv, envv, chroot, dir, attr, sys, pipe)
 	}
 
 	// posix_spawn requires NULL-terminated argv/envv.
@@ -271,6 +280,7 @@ func forkAndExecInChildCred(argv0 *byte, argv, envv []*byte, chroot, dir *byte, 
 		groups:      uintptr(groupsp),
 		ngroups:     uintptr(ngroups),
 		errpipe:     uintptr(pipe),
+		noctty:      boolToUintptr(sys.Noctty),
 	}
 	if cred != nil {
 		request.uid = uintptr(cred.Uid)

@@ -801,6 +801,7 @@ const (
 	ENFILE          = Errno(0x40000017)
 	ENOBUFS         = Errno(0x40000037)
 	ENODATA         = Errno(0x4000006e)
+	ENOATTR         = Errno(0x4000006e) // Hurd port patch: alias of ENODATA (continuity sysx)
 	ENODEV          = Errno(0x40000013)
 	ENOENT          = Errno(0x40000002)
 	ENOEXEC         = Errno(0x40000008)

@@ -352,9 +352,16 @@ var _hurd_imp_108 byte
 //go:cgo_import_static mkfifoat
 var _hurd_imp_110 byte
 
+//go:cgo_import_static accept4
+var _hurd_imp_111 byte
+
+//go:cgo_import_static pipe2
+var _hurd_imp_112 byte
+
 // The go_hurd_* helpers themselves live in the syso C object; the
 // trampolines in syscall_hurd_amd64.s reference them directly.
 //go:cgo_import_static go_hurd_accept
+//go:cgo_import_static go_hurd_accept4
 //go:cgo_import_static go_hurd_bind
 //go:cgo_import_static go_hurd_chdir
 //go:cgo_import_static go_hurd_chmod
@@ -416,6 +423,7 @@ var _hurd_imp_110 byte
 //go:cgo_import_static go_hurd_open
 //go:cgo_import_static go_hurd_openat
 //go:cgo_import_static go_hurd_pipe
+//go:cgo_import_static go_hurd_pipe2
 //go:cgo_import_static go_hurd_posix_spawn
 //go:cgo_import_static go_hurd_posix_spawnattr_destroy
 //go:cgo_import_static go_hurd_posix_spawnattr_init
