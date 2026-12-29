@@ -67,6 +67,7 @@ type libcSpawnCredRequest struct {
 	ngroups     uintptr
 	errpipe     uintptr
 	noctty      uintptr
+	setctty     uintptr
 }
 
 // forkExecPipe opens a pipe whose ends are close-on-exec, so a successful
@@ -126,7 +127,7 @@ func forkAndExecInChild(argv0 *byte, argv, envv []*byte, chroot *byte, dir *byte
 	// fd 0 from the controlling terminal (Noctty), or safely wire very
 	// wide descriptor tables (see spawnWideFileThreshold); those take
 	// the fork+exec helper, whose child performs each step directly.
-	if chroot != nil || sys.Credential != nil || sys.Noctty || len(attr.Files) > spawnWideFileThreshold {
+	if chroot != nil || sys.Credential != nil || sys.Noctty || sys.Setctty || len(attr.Files) > spawnWideFileThreshold {
 		return forkAndExecInChildCred(argv0, argv, envv, chroot, dir, attr, sys, pipe)
 	}
 
@@ -258,7 +259,7 @@ func forkAndExecInChildCred(argv0 *byte, argv, envv []*byte, chroot, dir *byte, 
 		setpgid = 1
 	}
 	ctty := -1
-	if sys.Foreground {
+	if sys.Foreground || sys.Setctty {
 		ctty = sys.Ctty
 	}
 
@@ -281,6 +282,7 @@ func forkAndExecInChildCred(argv0 *byte, argv, envv []*byte, chroot, dir *byte, 
 		ngroups:     uintptr(ngroups),
 		errpipe:     uintptr(pipe),
 		noctty:      boolToUintptr(sys.Noctty),
+		setctty:     boolToUintptr(sys.Setctty),
 	}
 	if cred != nil {
 		request.uid = uintptr(cred.Uid)

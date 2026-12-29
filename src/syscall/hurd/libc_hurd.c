@@ -1334,6 +1334,7 @@ struct go_hurd_spawn_cred_request {
 	unsigned long ngroups;
 	int errpipe;
 	unsigned long noctty;
+	unsigned long setctty;
 };
 
 static void go_hurd_cred_childerror(int pipefd, long err) {
@@ -1467,6 +1468,13 @@ static void go_hurd_spawn_cred_child(struct go_hurd_spawn_cred_request *r,
 	}
 	for (i = n; i < 3; i++)
 		close(i);
+
+	if (r->setctty) {
+		if (ioctl((int) r->ctty, TIOCSCTTY, 0) < 0) {
+			err = errno;
+			goto childerror;
+		}
+	}
 
 	execve(r->path, r->argv, r->envp);
 	err = errno;
